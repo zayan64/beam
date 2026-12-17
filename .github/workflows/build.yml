@@ -18,9 +18,38 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Set version info
+        run: |
+          echo "VERSION_CODE=${{ github.run_number }}" >> $GITHUB_ENV
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "VERSION_NAME=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
+          else
+            echo "VERSION_NAME=1.0.${{ github.run_number }}" >> $GITHUB_ENV
+          fi
+      - name: Decode keystore
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/beam.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/beam.jks" >> $GITHUB_ENV
+      - name: Build Signed Release APK
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+      - name: Rename APK
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        run: cp app/build/outputs/apk/release/app-release.apk "beam-v${VERSION_NAME}-arm64.apk"
       - uses: actions/upload-artifact@v4
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
         with:
-          name: beam-arm64-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: beam-v${{ env.VERSION_NAME }}-arm64
+          path: beam-v*-arm64.apk
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v') && secrets.KEYSTORE_BASE64 != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          files: beam-v*-arm64.apk
