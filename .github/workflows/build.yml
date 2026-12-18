@@ -29,25 +29,32 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             echo "VERSION_NAME=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
           else
-            echo "VERSION_NAME=1.0.${{ github.run_number }}" >> $GITHUB_ENV
+            echo "VERSION_NAME=1.2.${{ github.run_number }}" >> $GITHUB_ENV
           fi
       - name: Decode keystore
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "KEYSTORE_BASE64 secret missing" && exit 1
-          fi
+          [ -n "$KEYSTORE_BASE64" ] || { echo "KEYSTORE_BASE64 secret missing"; exit 1; }
           echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/beam.jks"
           echo "KEYSTORE_PATH=$RUNNER_TEMP/beam.jks" >> $GITHUB_ENV
       - name: Build Signed Release APK
         run: gradle assembleRelease --no-daemon
-      - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk "beam-v${VERSION_NAME}-arm64.apk"
+      - name: Package APK & Checksum
+        run: |
+          APK="beam-v${VERSION_NAME}-arm64.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          sha256sum "$APK" > "${APK}.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: beam-v${{ env.VERSION_NAME }}-arm64
-          path: beam-v*-arm64.apk
+          path: |
+            beam-v*-arm64.apk
+            beam-v*-arm64.apk.sha256
       - name: Publish GitHub Release on v* tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: beam-v*-arm64.apk
+          name: Beam v${{ env.VERSION_NAME }}
+          generate_release_notes: true
+          files: |
+            beam-v*-arm64.apk
+            beam-v*-arm64.apk.sha256
