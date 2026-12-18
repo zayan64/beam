@@ -102,6 +102,22 @@ object TransferEngine {
         } catch (_: Exception) { "0.0.0.0" }
     }
 
+    fun getGatewayIp(context: Context): String? {
+        return try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val nets = listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()
+            for (net in nets.distinct()) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                val lp = cm.getLinkProperties(net) ?: continue
+                val gw = lp.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
+                    ?: lp.dhcpServerAddress?.hostAddress
+                if (!gw.isNullOrBlank() && gw != "0.0.0.0") return gw
+            }
+            null
+        } catch (_: Exception) { null }
+    }
+
     suspend fun refreshNetwork() = withContext(Dispatchers.IO) {
         _state.update { it.copy(localIp = getLocalIp()) }
     }

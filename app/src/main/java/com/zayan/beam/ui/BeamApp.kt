@@ -60,6 +60,7 @@ fun BeamApp(
 ) {
     val state by TransferEngine.state.collectAsState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var screen by remember { mutableStateOf(Screen.HOME) }
 
     LaunchedEffect(Unit) { TransferEngine.refreshNetwork() }
@@ -269,8 +270,19 @@ private fun SendScreen(
                 Text("Scan QR", fontWeight = FontWeight.Bold)
             }
         }
-        Spacer(Modifier.height(18.dp))
-        OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Receiver IP (e.g. 192.168.29.10)") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = {
+                val gw = TransferEngine.getGatewayIp(context)
+                if (gw != null) host = gw
+            },
+            modifier = Modifier.fillMaxWidth().height(44.dp),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Text("Use Hotspot Gateway IP")
+        }
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Receiver IP (auto on hotspot)") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(value = port, onValueChange = { port = it.filter(Char::isDigit) }, label = { Text("Port") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(16.dp))
