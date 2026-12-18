@@ -23,6 +23,7 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -50,6 +51,10 @@ data class TransferState(
 
 object TransferEngine {
     const val DEFAULT_PORT = 48210
+    private const val PROTO_MAGIC_0 = 0x42.toByte() // 'B'
+    private const val PROTO_MAGIC_1 = 0x4D.toByte() // 'M'
+    private const val PROTO_VERSION = 3.toByte()
+    private const val PREFS_NAME = "beam_resume"
     private const val BUF_SIZE = 1024 * 1024
     private const val SOCK_BUF = 4 * 1024 * 1024
     private const val CONNECT_TIMEOUT_MS = 10_000
@@ -134,7 +139,58 @@ object TransferEngine {
         return if (base.isEmpty()) "beam_${System.currentTimeMillis()}" else base.take(180)
     }
 
-    private fun queryMeta(context: Context, uri: Uri): Pair<String, Long> {
+    private fun hex(bytes: ByteArray, limit: Int = 16): String {
+        val chars = "0123456789abcdef"
+        val out = StringBuilder(limit * 2)
+        for (i in 0 until minOf(limit, bytes.size)) {
+            val v = bytes[i].toInt() and 0xFF
+            out.append(chars[v ushr 4]).append(chars[v and 0x0F])
+        }
+        return out.toString()
+    }
+
+    private fun first64kFingerprint(context: Context, uri: Uri): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val tmp = ByteArray(65536)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            var left = tmp.size
+            while (left > 0) {
+                val n = input.read(tmp, 0, left)
+                if (n < 0) break
+                digest.update(tmp, 0, n)
+                left -= n
+            }
+        }
+        return hex(digest.digest(), 16)
+    }
+
+    private fun hashUri(context: Context, uri: Uri): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(BUF_SIZE)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        } ?: throw IllegalStateException("Cannot verify received file")
+        return digest.digest()
+    }
+
+    private fun hashFile(file: File): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(BUF_SIZE)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest()
+    }
+
+    private fun queryMeta(context: Context, uri: Uri): Triple<String, Long, String> {
         var name = "file_${System.currentTimeMillis()}"
         var size = -1L
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
@@ -149,11 +205,12 @@ object TransferEngine {
                 .getOrDefault(-1L)
         }
         if (size < 0L) throw IllegalArgumentException("Cannot determine size for $name")
-        return name to size
+        return Triple(name, size, first64kFingerprint(context, uri))
     }
 
     suspend fun startReceive(context: Context) = withContext(Dispatchers.IO) {
         cancelled = false
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _state.update {
             it.copy(
                 mode = Mode.WAITING, lanIp = getLanIp(context), port = DEFAULT_PORT,
@@ -162,8 +219,6 @@ object TransferEngine {
             )
         }
         val (wifiLock, wakeLock) = acquireLocks(context)
-        var currentUri: Uri? = null
-        var currentLegacyFile: File? = null
         try {
             val server = ServerSocket().apply {
                 reuseAddress = true
@@ -179,10 +234,20 @@ object TransferEngine {
                     s.soTimeout = READ_TIMEOUT_MS
                     s.receiveBufferSize = SOCK_BUF
                     val input = DataInputStream(BufferedInputStream(s.getInputStream(), BUF_SIZE))
+                    val output = DataOutputStream(s.getOutputStream())
+
+                    val m0 = input.readByte()
+                    val m1 = input.readByte()
+                    val ver = input.readByte()
+                    if (m0 != PROTO_MAGIC_0 || m1 != PROTO_MAGIC_1 || ver != PROTO_VERSION) {
+                        throw IllegalArgumentException("Update Beam on both devices to v2.3+")
+                    }
+
                     val totalFiles = input.readInt()
                     val totalBytes = input.readLong()
                     if (totalFiles !in 1..MAX_FILES || totalBytes < 0L) throw IllegalArgumentException("Invalid header")
                     _state.update { it.copy(mode = Mode.RECEIVING, totalBytes = totalBytes) }
+
                     val buf = ByteArray(BUF_SIZE)
                     val expectedHash = ByteArray(32)
                     val doneList = mutableListOf<FileEntry>()
@@ -200,72 +265,133 @@ object TransferEngine {
                         val fileName = sanitizeName(String(nameBytes, Charsets.UTF_8))
                         val fileSize = input.readLong()
                         if (fileSize < 0L) throw IllegalArgumentException("Invalid file size")
+                        val fp = input.readUTF()
+                        val key = "${fileName}_${fileSize}_$fp"
                         _state.update { it.copy(currentFile = fileName) }
 
-                        val digest = MessageDigest.getInstance("SHA-256")
-                        val copyLoop: (BufferedOutputStream) -> Unit = { out ->
-                            var remaining = fileSize
-                            while (remaining > 0 && !cancelled) {
-                                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                                val n = input.read(buf, 0, toRead)
-                                if (n < 0) throw IllegalStateException("Connection dropped")
-                                out.write(buf, 0, n)
-                                digest.update(buf, 0, n)
-                                remaining -= n
-                                totalDone += n
-                                val now = System.nanoTime()
-                                if (now - lastTick >= 200_000_000L) {
-                                    val dt = (now - lastTick) / 1e9
-                                    val bps = (totalDone - bytesAtTick) / dt
-                                    val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
-                                    lastTick = now; bytesAtTick = totalDone
-                                    _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            var outUri: Uri? = prefs.getString(key, null)?.let { Uri.parse(it) }
+                            var existingOffset = 0L
+                            if (outUri != null) {
+                                existingOffset = runCatching {
+                                    context.contentResolver.openFileDescriptor(outUri!!, "r")?.use { pfd ->
+                                        maxOf(0L, pfd.statSize)
+                                    } ?: -1L
+                                }.getOrDefault(-1L)
+                                if (existingOffset < 0L || existingOffset > fileSize) {
+                                    runCatching { context.contentResolver.delete(outUri!!, null, null) }
+                                    prefs.edit().remove(key).apply()
+                                    outUri = null
+                                    existingOffset = 0L
                                 }
                             }
-                            out.flush()
-                        }
+                            if (outUri == null) {
+                                val values = ContentValues().apply {
+                                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Beam")
+                                    put(MediaStore.Downloads.IS_PENDING, 1)
+                                }
+                                outUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                    ?: throw IllegalStateException("Cannot create output file")
+                                prefs.edit().putString(key, outUri.toString()).apply()
+                            }
 
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            val values = ContentValues().apply {
-                                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Beam")
-                                put(MediaStore.Downloads.IS_PENDING, 1)
+                            output.writeLong(existingOffset)
+                            output.flush()
+                            totalDone += existingOffset
+                            bytesAtTick = totalDone
+
+                            val inlineDigest = if (existingOffset == 0L) MessageDigest.getInstance("SHA-256") else null
+                            var remaining = fileSize - existingOffset
+                            if (remaining > 0L) {
+                                context.contentResolver.openFileDescriptor(outUri, "rw")?.use { pfd ->
+                                    FileOutputStream(pfd.fileDescriptor).use { rawOut ->
+                                        if (existingOffset > 0L) rawOut.channel.position(existingOffset)
+                                        val out = BufferedOutputStream(rawOut, BUF_SIZE)
+                                        while (remaining > 0 && !cancelled) {
+                                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                            val n = input.read(buf, 0, toRead)
+                                            if (n < 0) throw IllegalStateException("Connection dropped (resume saved)")
+                                            out.write(buf, 0, n)
+                                            inlineDigest?.update(buf, 0, n)
+                                            remaining -= n
+                                            totalDone += n
+                                            val now = System.nanoTime()
+                                            if (now - lastTick >= 200_000_000L) {
+                                                val dt = (now - lastTick) / 1e9
+                                                val bps = (totalDone - bytesAtTick) / dt
+                                                val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
+                                                lastTick = now; bytesAtTick = totalDone
+                                                _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
+                                            }
+                                        }
+                                        out.flush()
+                                    }
+                                } ?: throw IllegalStateException("Cannot open output file")
                             }
-                            val outUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                                ?: throw IllegalStateException("Cannot create output file")
-                            currentUri = outUri
-                            context.contentResolver.openOutputStream(outUri)?.use { raw ->
-                                BufferedOutputStream(raw, BUF_SIZE).use { copyLoop(it) }
-                            } ?: throw IllegalStateException("Cannot open output stream")
-                            if (cancelled) {
-                                context.contentResolver.delete(outUri, null, null); currentUri = null; return@withContext
-                            }
+                            if (cancelled) return@withContext
+
                             input.readFully(expectedHash)
-                            if (!digest.digest().contentEquals(expectedHash)) {
-                                context.contentResolver.delete(outUri, null, null); currentUri = null
+                            val actualHash = inlineDigest?.digest() ?: hashUri(context, outUri)
+                            if (!actualHash.contentEquals(expectedHash)) {
+                                runCatching { context.contentResolver.delete(outUri, null, null) }
+                                prefs.edit().remove(key).apply()
                                 throw IllegalStateException("Checksum mismatch on $fileName")
                             }
-                            values.clear(); values.put(MediaStore.Downloads.IS_PENDING, 0)
-                            context.contentResolver.update(outUri, values, null, null)
-                            currentUri = null
+                            val doneVals = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                            context.contentResolver.update(outUri, doneVals, null, null)
+                            prefs.edit().remove(key).apply()
                         } else {
                             @Suppress("DEPRECATION")
                             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Beam")
                             if (!dir.exists()) dir.mkdirs()
-                            var targetFile = File(dir, fileName)
-                            if (targetFile.exists()) targetFile = File(dir, "${System.currentTimeMillis()}_$fileName")
-                            currentLegacyFile = targetFile
-                            BufferedOutputStream(FileOutputStream(targetFile), BUF_SIZE).use { copyLoop(it) }
-                            if (cancelled) {
-                                targetFile.delete(); currentLegacyFile = null; return@withContext
+                            val partFile = File(dir, "$key.part")
+                            var existingOffset = if (partFile.exists()) partFile.length() else 0L
+                            if (existingOffset > fileSize) {
+                                partFile.delete()
+                                existingOffset = 0L
                             }
+                            output.writeLong(existingOffset)
+                            output.flush()
+                            totalDone += existingOffset
+                            bytesAtTick = totalDone
+
+                            val inlineDigest = if (existingOffset == 0L) MessageDigest.getInstance("SHA-256") else null
+                            var remaining = fileSize - existingOffset
+                            if (remaining > 0L) {
+                                BufferedOutputStream(FileOutputStream(partFile, existingOffset > 0L), BUF_SIZE).use { out ->
+                                    while (remaining > 0 && !cancelled) {
+                                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                        val n = input.read(buf, 0, toRead)
+                                        if (n < 0) throw IllegalStateException("Connection dropped (resume saved)")
+                                        out.write(buf, 0, n)
+                                        inlineDigest?.update(buf, 0, n)
+                                        remaining -= n
+                                        totalDone += n
+                                        val now = System.nanoTime()
+                                        if (now - lastTick >= 200_000_000L) {
+                                            val dt = (now - lastTick) / 1e9
+                                            val bps = (totalDone - bytesAtTick) / dt
+                                            val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
+                                            lastTick = now; bytesAtTick = totalDone
+                                            _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
+                                        }
+                                    }
+                                    out.flush()
+                                }
+                            }
+                            if (cancelled) return@withContext
+
                             input.readFully(expectedHash)
-                            if (!digest.digest().contentEquals(expectedHash)) {
-                                targetFile.delete(); currentLegacyFile = null
+                            val actualHash = inlineDigest?.digest() ?: hashFile(partFile)
+                            if (!actualHash.contentEquals(expectedHash)) {
+                                partFile.delete()
                                 throw IllegalStateException("Checksum mismatch on $fileName")
                             }
-                            MediaScannerConnection.scanFile(context, arrayOf(targetFile.absolutePath), null, null)
-                            currentLegacyFile = null
+                            var finalFile = File(dir, fileName)
+                            if (finalFile.exists()) finalFile = File(dir, "${System.currentTimeMillis()}_$fileName")
+                            if (!partFile.renameTo(finalFile)) partFile.copyTo(finalFile, overwrite = true).also { partFile.delete() }
+                            MediaScannerConnection.scanFile(context, arrayOf(finalFile.absolutePath), null, null)
                         }
 
                         doneList.add(FileEntry(fileName, fileSize, true))
@@ -282,8 +408,6 @@ object TransferEngine {
                 }
             }
         } catch (e: Exception) {
-            currentUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
-            currentLegacyFile?.let { runCatching { it.delete() } }
             if (!cancelled) _state.update { it.copy(mode = Mode.ERROR, error = e.message ?: "Receive failed") }
         } finally {
             activeServer = null; activeSocket = null
@@ -317,8 +441,15 @@ object TransferEngine {
                 s.soTimeout = READ_TIMEOUT_MS
                 s.sendBufferSize = SOCK_BUF
                 val out = DataOutputStream(BufferedOutputStream(s.getOutputStream(), BUF_SIZE))
+                val inputAck = DataInputStream(s.getInputStream())
+
+                out.writeByte(PROTO_MAGIC_0.toInt())
+                out.writeByte(PROTO_MAGIC_1.toInt())
+                out.writeByte(PROTO_VERSION.toInt())
                 out.writeInt(metas.size)
                 out.writeLong(totalBytes)
+                out.flush()
+
                 val buf = ByteArray(BUF_SIZE)
                 var totalDone = 0L
                 var lastTick = System.nanoTime()
@@ -326,35 +457,85 @@ object TransferEngine {
 
                 metas.forEachIndexed { idx, (uri, meta) ->
                     if (cancelled) return@forEachIndexed
-                    val (name, size) = meta
+                    val (name, size, fp) = meta
                     _state.update { it.copy(currentFile = name) }
                     val nameBytes = name.toByteArray(Charsets.UTF_8)
                     out.writeInt(nameBytes.size)
                     out.write(nameBytes)
                     out.writeLong(size)
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    context.contentResolver.openInputStream(uri)?.use { rawIn ->
-                        val input = BufferedInputStream(rawIn, BUF_SIZE)
-                        var remaining = size
-                        while (remaining > 0 && !cancelled) {
-                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                            val n = input.read(buf, 0, toRead)
-                            if (n < 0) throw IllegalStateException("Unexpected end of $name")
-                            out.write(buf, 0, n)
-                            digest.update(buf, 0, n)
-                            remaining -= n
-                            totalDone += n
-                            val now = System.nanoTime()
-                            if (now - lastTick >= 200_000_000L) {
-                                val dt = (now - lastTick) / 1e9
-                                val bps = (totalDone - bytesAtTick) / dt
-                                val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
-                                lastTick = now; bytesAtTick = totalDone
-                                _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
+                    out.writeUTF(fp)
+                    out.flush()
+
+                    val resumeOffset = inputAck.readLong().coerceIn(0L, size)
+                    totalDone += resumeOffset
+                    bytesAtTick = totalDone
+
+                    val inlineDigest = if (resumeOffset == 0L) MessageDigest.getInstance("SHA-256") else null
+                    var remaining = size - resumeOffset
+                    if (remaining > 0L) {
+                        var seekedViaChannel = false
+                        if (resumeOffset > 0L) {
+                            runCatching {
+                                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                                    FileInputStream(pfd.fileDescriptor).use { rawIn ->
+                                        rawIn.channel.position(resumeOffset)
+                                        seekedViaChannel = true
+                                        val input = BufferedInputStream(rawIn, BUF_SIZE)
+                                        while (remaining > 0 && !cancelled) {
+                                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                            val n = input.read(buf, 0, toRead)
+                                            if (n < 0) throw IllegalStateException("Unexpected end of $name")
+                                            out.write(buf, 0, n)
+                                            remaining -= n
+                                            totalDone += n
+                                            val now = System.nanoTime()
+                                            if (now - lastTick >= 200_000_000L) {
+                                                val dt = (now - lastTick) / 1e9
+                                                val bps = (totalDone - bytesAtTick) / dt
+                                                val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
+                                                lastTick = now; bytesAtTick = totalDone
+                                                _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                    } ?: throw IllegalStateException("Cannot read $name")
-                    if (!cancelled) out.write(digest.digest())
+                        if (!seekedViaChannel && remaining > 0L) {
+                            context.contentResolver.openInputStream(uri)?.use { rawIn ->
+                                var toSkip = resumeOffset
+                                while (toSkip > 0L) {
+                                    val sk = rawIn.skip(toSkip)
+                                    if (sk <= 0L) {
+                                        if (rawIn.read() < 0) break else toSkip -= 1L
+                                    } else toSkip -= sk
+                                }
+                                val input = BufferedInputStream(rawIn, BUF_SIZE)
+                                while (remaining > 0 && !cancelled) {
+                                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                    val n = input.read(buf, 0, toRead)
+                                    if (n < 0) throw IllegalStateException("Unexpected end of $name")
+                                    out.write(buf, 0, n)
+                                    inlineDigest?.update(buf, 0, n)
+                                    remaining -= n
+                                    totalDone += n
+                                    val now = System.nanoTime()
+                                    if (now - lastTick >= 200_000_000L) {
+                                        val dt = (now - lastTick) / 1e9
+                                        val bps = (totalDone - bytesAtTick) / dt
+                                        val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
+                                        lastTick = now; bytesAtTick = totalDone
+                                        _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
+                                    }
+                                }
+                            } ?: throw IllegalStateException("Cannot read $name")
+                        }
+                    }
+                    if (!cancelled) {
+                        val finalHash = inlineDigest?.digest() ?: hashUri(context, uri)
+                        out.write(finalHash)
+                        out.flush()
+                    }
                     entries[idx] = entries[idx].copy(done = true)
                     _state.update { it.copy(files = entries.toList(), transferredBytes = totalDone) }
                 }
