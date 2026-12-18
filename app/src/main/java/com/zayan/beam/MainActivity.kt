@@ -10,93 +10,79 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
-import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.zayan.beam.net.TransferEngine
+import com.zayan.beam.net.WifiDirectManager
 import com.zayan.beam.ui.BeamApp
 import com.zayan.beam.ui.BeamTheme
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val picked = mutableStateListOf<Uri>()
-    private val scannedTarget = mutableStateOf<Triple<String, Int, String>?>(null)
+    private lateinit var p2p: WifiDirectManager
+    private var pendingAction: (() -> Unit)? = null
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         picked.clear()
         picked.addAll(uris)
     }
 
-    private val wifiPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startHotspotNow()
-        else Toast.makeText(this, "Wi-Fi permission required for Direct Hotspot", Toast.LENGTH_SHORT).show()
+    private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) pendingAction?.invoke()
+        else Toast.makeText(this, "Nearby Wi-Fi permission is required for Wi-Fi Direct", Toast.LENGTH_LONG).show()
+        pendingAction = null
     }
 
-    private fun startHotspotNow() {
-        TransferEngine.startHotspot(this) { err ->
-            runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_LONG).show() }
-        }
-    }
-
-    private fun toggleHotspot(enable: Boolean) {
-        if (!enable) {
-            TransferEngine.stopHotspot()
-            return
-        }
+    private fun withP2pPermission(action: () -> Unit) {
         val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Manifest.permission.NEARBY_WIFI_DEVICES
         } else {
             Manifest.permission.ACCESS_FINE_LOCATION
         }
         if (ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED) {
-            startHotspotNow()
+            action()
         } else {
-            wifiPermLauncher.launch(perm)
+            pendingAction = action
+            permLauncher.launch(perm)
         }
-    }
-
-    private fun scanQr() {
-        val opts = GmsBarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-        GmsBarcodeScanning.getClient(this, opts).startScan()
-            .addOnSuccessListener { barcode ->
-                val raw = barcode.rawValue ?: return@addOnSuccessListener
-                val uri = Uri.parse(raw)
-                val host = uri.host ?: return@addOnSuccessListener
-                val port = if (uri.port > 0) uri.port else TransferEngine.DEFAULT_PORT
-                val pin = uri.lastPathSegment ?: return@addOnSuccessListener
-                scannedTarget.value = Triple(host, port, pin)
-            }
-            .addOnFailureListener {
-                Toast.makeText(this, "QR scan cancelled or unavailable", Toast.LENGTH_SHORT).show()
-            }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        p2p = WifiDirectManager(this)
+        p2p.register()
         setContent {
+            val p2pState by p2p.state.collectAsState()
             BeamTheme {
                 BeamApp(
                     pickedUris = picked,
-                    scannedTarget = scannedTarget.value,
-                    onClearScanned = { scannedTarget.value = null },
+                    p2pState = p2pState,
                     onPickFiles = { picker.launch(arrayOf("*/*")) },
-                    onScanQr = { scanQr() },
-                    onToggleHotspot = { toggleHotspot(it) },
-                    onStartReceive = { lifecycleScope.launch { TransferEngine.startReceive(applicationContext) } },
-                    onStartSend = { host, port, pin ->
+                    onStartReceive = {
+                        withP2pPermission { p2p.startGroup() }
+                        lifecycleScope.launch { TransferEngine.startReceive(applicationContext) }
+                    },
+                    onStartScan = { withP2pPermission { p2p.discoverPeers() } },
+                    onConnectPeer = { device -> withP2pPermission { p2p.connectTo(device) } },
+                    onStopP2p = { p2p.stop() },
+                    onStartSend = { host, port ->
                         lifecycleScope.launch {
-                            TransferEngine.startSend(applicationContext, host, port, pin, picked.toList())
+                            TransferEngine.startSend(applicationContext, host, port, picked.toList())
                         }
                     }
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        p2p.unregister()
+        p2p.stop()
+        super.onDestroy()
     }
 }

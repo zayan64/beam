@@ -1,8 +1,8 @@
 package com.zayan.beam.ui
 
 import android.net.Uri
+import android.net.wifi.p2p.WifiP2pDevice
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -21,17 +21,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zayan.beam.net.Mode
-import com.zayan.beam.net.QrUtil
+import com.zayan.beam.net.P2pState
 import com.zayan.beam.net.TransferEngine
 import com.zayan.beam.net.TransferState
 import kotlinx.coroutines.launch
@@ -51,20 +50,31 @@ private fun fmtSpeed(bps: Double): String = String.format(Locale.US, "%.1f", bps
 @Composable
 fun BeamApp(
     pickedUris: List<Uri>,
-    scannedTarget: Triple<String, Int, String>?,
-    onClearScanned: () -> Unit,
+    p2pState: P2pState,
     onPickFiles: () -> Unit,
-    onScanQr: () -> Unit,
-    onToggleHotspot: (Boolean) -> Unit,
     onStartReceive: () -> Unit,
-    onStartSend: (String, Int, String) -> Unit
+    onStartScan: () -> Unit,
+    onConnectPeer: (WifiP2pDevice) -> Unit,
+    onStopP2p: () -> Unit,
+    onStartSend: (String, Int) -> Unit
 ) {
     val state by TransferEngine.state.collectAsState()
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf(Screen.HOME) }
+    var autoSent by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) { TransferEngine.refreshNetwork() }
+    LaunchedEffect(Unit) { TransferEngine.refreshLanIp(context) }
+
+    LaunchedEffect(p2pState.isConnected, p2pState.groupOwnerIp, screen) {
+        if (screen == Screen.SEND && p2pState.isConnected && !p2pState.isGroupOwner &&
+            !p2pState.groupOwnerIp.isNullOrBlank() && pickedUris.isNotEmpty() && !autoSent
+        ) {
+            autoSent = true
+            onStartSend(p2pState.groupOwnerIp, TransferEngine.DEFAULT_PORT)
+        }
+    }
+
     LaunchedEffect(state.mode) {
         if (state.mode == Mode.RECEIVING || state.mode == Mode.SENDING || state.mode == Mode.DONE || state.mode == Mode.ERROR) {
             screen = Screen.TRANSFER
@@ -76,8 +86,8 @@ fun BeamApp(
             when (screen) {
                 Screen.HOME -> HomeScreen(
                     state = state,
-                    onRefresh = { scope.launch { TransferEngine.refreshNetwork() } },
-                    onSend = { screen = Screen.SEND },
+                    onRefresh = { scope.launch { TransferEngine.refreshLanIp(context) } },
+                    onSend = { autoSent = false; screen = Screen.SEND },
                     onReceive = {
                         screen = Screen.RECEIVE
                         onStartReceive()
@@ -85,27 +95,31 @@ fun BeamApp(
                 )
                 Screen.RECEIVE -> ReceiveScreen(
                     state = state,
-                    onRefresh = { scope.launch { TransferEngine.refreshNetwork() } },
-                    onToggleHotspot = onToggleHotspot,
+                    p2pState = p2pState,
                     onBack = {
                         TransferEngine.cancel()
-                        onToggleHotspot(false)
+                        onStopP2p()
                         screen = Screen.HOME
                     }
                 )
                 Screen.SEND -> SendScreen(
                     pickedCount = pickedUris.size,
-                    scannedTarget = scannedTarget,
-                    onClearScanned = onClearScanned,
-                    onBack = { screen = Screen.HOME },
+                    p2pState = p2pState,
+                    onBack = {
+                        onStopP2p()
+                        screen = Screen.HOME
+                    },
                     onPick = onPickFiles,
-                    onScanQr = onScanQr,
-                    onGo = { host, port, pin -> onStartSend(host, port, pin) }
+                    onScan = onStartScan,
+                    onConnect = onConnectPeer,
+                    onManualSend = { host, port -> onStartSend(host, port) }
                 )
                 Screen.TRANSFER -> TransferScreen(
                     state = state,
                     onClose = {
                         TransferEngine.cancel()
+                        onStopP2p()
+                        autoSent = false
                         screen = Screen.HOME
                     }
                 )
@@ -117,20 +131,13 @@ fun BeamApp(
 @Composable
 private fun HomeScreen(state: TransferState, onRefresh: () -> Unit, onSend: () -> Unit, onReceive: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Beam", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Surface(shape = CircleShape, color = CardDark, modifier = Modifier.clip(CircleShape).clickable(onClick = onRefresh)) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(if (state.localIp != "0.0.0.0") AccentGreen else Color(0xFFF59E0B)))
+                Row(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(AccentGreen))
                     Spacer(Modifier.width(8.dp))
-                    Text(state.localIp, fontSize = 13.sp, color = Color(0xFFD1D5DB))
+                    Text(if (state.lanIp != "0.0.0.0") state.lanIp else "Wi-Fi Direct Ready", fontSize = 13.sp, color = Color(0xFFD1D5DB))
                     Spacer(Modifier.width(6.dp))
                     Icon(Icons.Rounded.Refresh, "Refresh", tint = TextMuted, modifier = Modifier.size(14.dp))
                 }
@@ -138,25 +145,20 @@ private fun HomeScreen(state: TransferState, onRefresh: () -> Unit, onSend: () -
         }
         Spacer(Modifier.height(28.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            ActionCard("Send", "Pick files & scan", AccentCyan, Modifier.weight(1f).height(168.dp), onSend)
-            ActionCard("Receive", "QR or Direct Hotspot", AccentGreen, Modifier.weight(1f).height(168.dp), onReceive)
+            ActionCard("Send", "Find nearby device", AccentCyan, Modifier.weight(1f).height(168.dp), onSend)
+            ActionCard("Receive", "Offline Wi-Fi Direct", AccentGreen, Modifier.weight(1f).height(168.dp), onReceive)
         }
         Spacer(Modifier.height(28.dp))
         Text("Recent", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
         Spacer(Modifier.height(10.dp))
         if (state.recent.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(CardDark).padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) { Text("No transfers yet", color = TextMuted, fontSize = 14.sp) }
+            Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(CardDark).padding(24.dp), contentAlignment = Alignment.Center) {
+                Text("No transfers yet", color = TextMuted, fontSize = 14.sp)
+            }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(state.recent) { item ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(CardDark).padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(CardDark).padding(16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text(item.name, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.White)
                         Spacer(Modifier.width(12.dp))
                         Text(fmtBytes(item.size), color = TextMuted, fontSize = 13.sp)
@@ -183,42 +185,31 @@ private fun ActionCard(title: String, subtitle: String, accent: Color, modifier:
 }
 
 @Composable
-private fun ReceiveScreen(state: TransferState, onRefresh: () -> Unit, onToggleHotspot: (Boolean) -> Unit, onBack: () -> Unit) {
-    val payload = "beam://${state.localIp}:${state.port}/${state.pin}"
-    val qrBitmap = remember(payload) { QrUtil.generate(payload, 560) }
-
+private fun ReceiveScreen(state: TransferState, p2pState: P2pState, onBack: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
-                Text("Ready to Receive", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-            }
-            IconButton(onClick = onRefresh) { Icon(Icons.Rounded.Refresh, "Refresh IP", tint = TextMuted) }
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
+            Text("Ready to Receive", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
         }
         Spacer(Modifier.weight(1f))
-        Surface(shape = RoundedCornerShape(28.dp), color = Color.White) {
-            Image(bitmap = qrBitmap.asImageBitmap(), contentDescription = "QR Code", modifier = Modifier.size(250.dp).padding(16.dp))
-        }
-        Spacer(Modifier.height(20.dp))
-        Text("IP: ${state.localIp}  ·  Port: ${state.port}", fontSize = 15.sp, color = Color(0xFFD1D5DB))
-        Spacer(Modifier.height(6.dp))
-        Text("PIN: ${state.pin}", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = AccentCyan, style = TextStyle(fontFeatureSettings = "tnum"))
-        if (state.hotspotActive && state.hotspotSsid.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Surface(shape = RoundedCornerShape(14.dp), color = CardDark) {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Hotspot: ${state.hotspotSsid}", color = AccentGreen, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Password: ${state.hotspotPassword}", color = Color.White, fontSize = 13.sp)
+        Surface(shape = RoundedCornerShape(28.dp), color = CardDark, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(modifier = Modifier.size(72.dp).clip(CircleShape).background(AccentGreen.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Add, null, tint = AccentGreen, modifier = Modifier.size(34.dp))
+                }
+                Spacer(Modifier.height(18.dp))
+                Text(p2pState.status, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                if (p2pState.error.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(p2pState.error, color = Color(0xFFF87171), fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(14.dp))
+                Text("Wi-Fi Direct: 192.168.49.1:${state.port}", fontSize = 14.sp, color = AccentCyan, style = TextStyle(fontFeatureSettings = "tnum"))
+                if (state.lanIp != "0.0.0.0") {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Same Wi-Fi: ${state.lanIp}:${state.port}", fontSize = 13.sp, color = TextMuted)
                 }
             }
-        }
-        Spacer(Modifier.height(16.dp))
-        Button(
-            onClick = { onToggleHotspot(!state.hotspotActive) },
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = if (state.hotspotActive) AccentGreen else CardElevated, contentColor = if (state.hotspotActive) Color(0xFF061611) else Color.White)
-        ) {
-            Text(if (state.hotspotActive) "Stop Direct Hotspot" else "Start Direct Hotspot")
         }
         Spacer(Modifier.weight(1f))
     }
@@ -227,26 +218,15 @@ private fun ReceiveScreen(state: TransferState, onRefresh: () -> Unit, onToggleH
 @Composable
 private fun SendScreen(
     pickedCount: Int,
-    scannedTarget: Triple<String, Int, String>?,
-    onClearScanned: () -> Unit,
+    p2pState: P2pState,
     onBack: () -> Unit,
     onPick: () -> Unit,
-    onScanQr: () -> Unit,
-    onGo: (String, Int, String) -> Unit
+    onScan: () -> Unit,
+    onConnect: (WifiP2pDevice) -> Unit,
+    onManualSend: (String, Int) -> Unit
 ) {
+    var manualOpen by remember { mutableStateOf(false) }
     var host by remember { mutableStateOf("") }
-    var port by remember { mutableStateOf(TransferEngine.DEFAULT_PORT.toString()) }
-    var pin by remember { mutableStateOf("") }
-    val context = LocalContext.current
-
-    LaunchedEffect(scannedTarget) {
-        if (scannedTarget != null) {
-            host = scannedTarget.first
-            port = scannedTarget.second.toString()
-            pin = scannedTarget.third
-            onClearScanned()
-        }
-    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -265,40 +245,47 @@ private fun SendScreen(
                 Text(if (pickedCount == 0) "Pick Files" else "$pickedCount selected")
             }
             Button(
-                onClick = onScanQr, modifier = Modifier.weight(1f).height(54.dp),
+                onClick = onScan, enabled = pickedCount > 0, modifier = Modifier.weight(1f).height(54.dp),
                 shape = RoundedCornerShape(18.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = Color(0xFF061611))
-            ) {
-                Text("Scan QR", fontWeight = FontWeight.Bold)
+                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF081216))
+            ) { Text("Find Devices", fontWeight = FontWeight.Bold) }
+        }
+        Spacer(Modifier.height(14.dp))
+        Text(p2pState.status, fontSize = 13.sp, color = TextMuted)
+        if (p2pState.error.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(p2pState.error, fontSize = 13.sp, color = Color(0xFFF87171))
+        }
+        Spacer(Modifier.height(14.dp))
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(p2pState.peers) { peer ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp), color = CardDark,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).clickable(enabled = pickedCount > 0) { onConnect(peer) }
+                ) {
+                    Row(modifier = Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(peer.deviceName.ifBlank { "Android Device" }, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Text("Tap to send via Wi-Fi Direct", color = TextMuted, fontSize = 12.sp)
+                        }
+                        Icon(Icons.AutoMirrored.Rounded.Send, null, tint = AccentCyan)
+                    }
+                }
             }
         }
-        Spacer(Modifier.height(12.dp))
-        OutlinedButton(
-            onClick = {
-                val gw = TransferEngine.getGatewayIp(context)
-                if (gw != null) host = gw
-            },
-            modifier = Modifier.fillMaxWidth().height(44.dp),
-            shape = RoundedCornerShape(14.dp)
-        ) {
-            Text("Use Hotspot Gateway IP")
+        TextButton(onClick = { manualOpen = !manualOpen }) {
+            Text(if (manualOpen) "Hide manual IP" else "Same Wi-Fi / Manual IP fallback", color = TextMuted)
         }
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Receiver IP (auto on hotspot)") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            OutlinedTextField(value = port, onValueChange = { port = it.filter(Char::isDigit) }, label = { Text("Port") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(16.dp))
-            OutlinedTextField(value = pin, onValueChange = { pin = it.filter(Char::isDigit).take(4) }, label = { Text("4-digit PIN") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(16.dp))
-        }
-        Spacer(Modifier.height(22.dp))
-        Button(
-            onClick = { onGo(host, port.toIntOrNull() ?: TransferEngine.DEFAULT_PORT, pin) },
-            enabled = pickedCount > 0 && host.isNotBlank() && pin.length == 4,
-            modifier = Modifier.fillMaxWidth().height(56.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF081216))
-        ) {
-            Text("Start Transfer", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        if (manualOpen) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP (e.g. 192.168.49.1)") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp))
+                Button(
+                    onClick = { onManualSend(host, TransferEngine.DEFAULT_PORT) },
+                    enabled = pickedCount > 0 && host.isNotBlank(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = Color(0xFF061611))
+                ) { Text("Send") }
+            }
         }
     }
 }
@@ -319,7 +306,7 @@ private fun TransferScreen(state: TransferState, onClose: () -> Unit) {
         Surface(shape = RoundedCornerShape(28.dp), color = CardDark, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(24.dp)) {
                 Text(
-                    if (isError) state.error else "${fmtSpeed(state.speedMbpsBytes)} MB/s",
+                    if (isError) state.error else "${fmtSpeed(state.speedBps)} MB/s",
                     fontSize = if (isError) 17.sp else 44.sp, fontWeight = FontWeight.Bold,
                     color = if (isDone) AccentGreen else if (isError) Color(0xFFF87171) else AccentCyan,
                     style = TextStyle(fontFeatureSettings = "tnum")
