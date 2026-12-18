@@ -330,7 +330,7 @@ object TransferEngine {
                             totalDone += existingOffset
                             bytesAtTick = totalDone
 
-                            val inlineDigest = if (existingOffset == 0L) MessageDigest.getInstance("SHA-256") else null
+                            val inlineDigest = MessageDigest.getInstance("SHA-256")
                             var remaining = fileSize - existingOffset
                             if (remaining > 0L) {
                                 context.contentResolver.openFileDescriptor(outUri, "rw")?.use { pfd ->
@@ -342,7 +342,7 @@ object TransferEngine {
                                             val n = input.read(buf, 0, toRead)
                                             if (n < 0) throw IllegalStateException("Connection dropped (resume saved)")
                                             out.write(buf, 0, n)
-                                            inlineDigest?.update(buf, 0, n)
+                                            inlineDigest.update(buf, 0, n)
                                             remaining -= n
                                             totalDone += n
                                             val now = System.nanoTime()
@@ -361,7 +361,7 @@ object TransferEngine {
                             if (cancelled) return@withContext
 
                             input.readFully(expectedHash)
-                            if (inlineDigest != null) {
+                            {
                                 val actualHash = inlineDigest.digest()
                                 if (!actualHash.contentEquals(expectedHash)) {
                                     runCatching { context.contentResolver.delete(outUri, null, null) }
@@ -393,7 +393,7 @@ object TransferEngine {
                             totalDone += existingOffset
                             bytesAtTick = totalDone
 
-                            val inlineDigest = if (existingOffset == 0L) MessageDigest.getInstance("SHA-256") else null
+                            val inlineDigest = MessageDigest.getInstance("SHA-256")
                             var remaining = fileSize - existingOffset
                             if (remaining > 0L) {
                                 BufferedOutputStream(FileOutputStream(partFile, existingOffset > 0L), BUF_SIZE).use { out ->
@@ -402,7 +402,7 @@ object TransferEngine {
                                         val n = input.read(buf, 0, toRead)
                                         if (n < 0) throw IllegalStateException("Connection dropped (resume saved)")
                                         out.write(buf, 0, n)
-                                        inlineDigest?.update(buf, 0, n)
+                                        inlineDigest.update(buf, 0, n)
                                         remaining -= n
                                         totalDone += n
                                         val now = System.nanoTime()
@@ -420,7 +420,7 @@ object TransferEngine {
                             if (cancelled) return@withContext
 
                             input.readFully(expectedHash)
-                            if (inlineDigest != null) {
+                            {
                                 val actualHash = inlineDigest.digest()
                                 if (!actualHash.contentEquals(expectedHash)) {
                                     partFile.delete()
@@ -543,7 +543,7 @@ object TransferEngine {
                     totalDone += resumeOffset
                     bytesAtTick = totalDone
 
-                    val inlineDigest = if (resumeOffset == 0L) MessageDigest.getInstance("SHA-256") else null
+                    val inlineDigest = MessageDigest.getInstance("SHA-256")
                     var remaining = size - resumeOffset
                     if (remaining > 0L) {
                         var seekedViaChannel = false
@@ -559,6 +559,7 @@ object TransferEngine {
                                             val n = input.read(buf, 0, toRead)
                                             if (n < 0) throw IllegalStateException("Unexpected end of $name")
                                             out.write(buf, 0, n)
+                                            inlineDigest.update(buf, 0, n)
                                             remaining -= n
                                             totalDone += n
                                             val now = System.nanoTime()
@@ -589,7 +590,7 @@ object TransferEngine {
                                     val n = input.read(buf, 0, toRead)
                                     if (n < 0) throw IllegalStateException("Unexpected end of $name")
                                     out.write(buf, 0, n)
-                                    inlineDigest?.update(buf, 0, n)
+                                    inlineDigest.update(buf, 0, n)
                                     remaining -= n
                                     totalDone += n
                                     val now = System.nanoTime()
@@ -605,7 +606,7 @@ object TransferEngine {
                         }
                     }
                     if (!cancelled) {
-                        val finalHash = inlineDigest?.digest() ?: ByteArray(32)
+                        val finalHash = inlineDigest.digest()
                         out.write(finalHash)
                         out.flush()
                     }
