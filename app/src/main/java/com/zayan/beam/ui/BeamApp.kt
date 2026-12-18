@@ -38,6 +38,13 @@ import java.util.Locale
 
 enum class Screen { HOME, RECEIVE, SEND, TRANSFER }
 
+data class PickedFile(
+    val uri: Uri,
+    val name: String,
+    val size: Long,
+    val mime: String
+)
+
 private fun fmtBytes(bytes: Long): String = when {
     bytes >= 1_073_741_824L -> String.format(Locale.US, "%.2f GB", bytes / 1_073_741_824.0)
     bytes >= 1_048_576L -> String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
@@ -47,11 +54,28 @@ private fun fmtBytes(bytes: Long): String = when {
 
 private fun fmtSpeed(bps: Double): String = String.format(Locale.US, "%.1f", bps / 1_048_576.0)
 
+private fun badgeFor(item: PickedFile): Pair<String, Color> {
+    val m = item.mime.lowercase(Locale.US)
+    val n = item.name.lowercase(Locale.US)
+    return when {
+        m.startsWith("video/") || n.endsWith(".mp4") || n.endsWith(".mkv") -> "VID" to Color(0xFF22D3EE)
+        m.startsWith("image/") || n.endsWith(".jpg") || n.endsWith(".png") || n.endsWith(".webp") -> "IMG" to Color(0xFF10B981)
+        m.startsWith("audio/") || n.endsWith(".mp3") || n.endsWith(".flac") -> "AUD" to Color(0xFFF59E0B)
+        n.endsWith(".apk") -> "APK" to Color(0xFFA78BFA)
+        else -> "DOC" to Color(0xFF60A5FA)
+    }
+}
+
 @Composable
 fun BeamApp(
-    pickedUris: List<Uri>,
+    pickedFiles: List<PickedFile>,
+    openSendSignal: Int,
     p2pState: P2pState,
+    onPickMedia: () -> Unit,
     onPickFiles: () -> Unit,
+    onPickFolder: () -> Unit,
+    onRemoveFile: (Uri) -> Unit,
+    onClearFiles: () -> Unit,
     onStartReceive: () -> Unit,
     onStartScan: () -> Unit,
     onConnectPeer: (WifiP2pDevice) -> Unit,
@@ -66,9 +90,16 @@ fun BeamApp(
 
     LaunchedEffect(Unit) { TransferEngine.refreshLanIp(context) }
 
+    LaunchedEffect(openSendSignal) {
+        if (openSendSignal > 0) {
+            autoSent = false
+            screen = Screen.SEND
+        }
+    }
+
     LaunchedEffect(p2pState.isConnected, p2pState.groupOwnerIp, screen) {
         if (screen == Screen.SEND && p2pState.isConnected && !p2pState.isGroupOwner &&
-            !p2pState.groupOwnerIp.isNullOrBlank() && pickedUris.isNotEmpty() && !autoSent
+            !p2pState.groupOwnerIp.isNullOrBlank() && pickedFiles.isNotEmpty() && !autoSent
         ) {
             autoSent = true
             onStartSend(p2pState.groupOwnerIp, TransferEngine.DEFAULT_PORT)
@@ -103,13 +134,17 @@ fun BeamApp(
                     }
                 )
                 Screen.SEND -> SendScreen(
-                    pickedCount = pickedUris.size,
+                    pickedFiles = pickedFiles,
                     p2pState = p2pState,
                     onBack = {
                         onStopP2p()
                         screen = Screen.HOME
                     },
-                    onPick = onPickFiles,
+                    onPickMedia = onPickMedia,
+                    onPickFiles = onPickFiles,
+                    onPickFolder = onPickFolder,
+                    onRemoveFile = onRemoveFile,
+                    onClearFiles = onClearFiles,
                     onScan = onStartScan,
                     onConnect = onConnectPeer,
                     onManualSend = { host, port -> onStartSend(host, port) }
@@ -145,7 +180,7 @@ private fun HomeScreen(state: TransferState, onRefresh: () -> Unit, onSend: () -
         }
         Spacer(Modifier.height(28.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            ActionCard("Send", "Find nearby device", AccentCyan, Modifier.weight(1f).height(168.dp), onSend)
+            ActionCard("Send", "Media, files & folders", AccentCyan, Modifier.weight(1f).height(168.dp), onSend)
             ActionCard("Receive", "Offline Wi-Fi Direct", AccentGreen, Modifier.weight(1f).height(168.dp), onReceive)
         }
         Spacer(Modifier.height(28.dp))
@@ -153,7 +188,7 @@ private fun HomeScreen(state: TransferState, onRefresh: () -> Unit, onSend: () -
         Spacer(Modifier.height(10.dp))
         if (state.recent.isEmpty()) {
             Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(CardDark).padding(24.dp), contentAlignment = Alignment.Center) {
-                Text("No transfers yet", color = TextMuted, fontSize = 14.sp)
+                Text("No transfers yet · Tip: Share directly from Gallery", color = TextMuted, fontSize = 13.sp)
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -216,72 +251,136 @@ private fun ReceiveScreen(state: TransferState, p2pState: P2pState, onBack: () -
 }
 
 @Composable
+private fun PickerPill(label: String, accent: Color, modifier: Modifier, onClick: () -> Unit) {
+    Surface(
+        modifier = modifier.height(48.dp).clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick),
+        color = CardDark,
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+            Spacer(Modifier.width(7.dp))
+            Text(label, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        }
+    }
+}
+
+@Composable
 private fun SendScreen(
-    pickedCount: Int,
+    pickedFiles: List<PickedFile>,
     p2pState: P2pState,
     onBack: () -> Unit,
-    onPick: () -> Unit,
+    onPickMedia: () -> Unit,
+    onPickFiles: () -> Unit,
+    onPickFolder: () -> Unit,
+    onRemoveFile: (Uri) -> Unit,
+    onClearFiles: () -> Unit,
     onScan: () -> Unit,
     onConnect: (WifiP2pDevice) -> Unit,
     onManualSend: (String, Int) -> Unit
 ) {
     var manualOpen by remember { mutableStateOf(false) }
     var host by remember { mutableStateOf("") }
+    val totalSelectedBytes = remember(pickedFiles) { pickedFiles.sumOf { it.size } }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
-            Text("Send Files", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-        }
-        Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(
-                onClick = onPick, modifier = Modifier.weight(1f).height(54.dp),
-                shape = RoundedCornerShape(18.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = CardElevated, contentColor = Color.White)
-            ) {
-                Icon(Icons.Rounded.Add, null)
-                Spacer(Modifier.width(6.dp))
-                Text(if (pickedCount == 0) "Pick Files" else "$pickedCount selected")
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
+                Text("Send Files", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
             }
+            if (pickedFiles.isNotEmpty()) {
+                TextButton(onClick = onClearFiles) { Text("Clear", color = TextMuted) }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            PickerPill("Media", AccentGreen, Modifier.weight(1f), onPickMedia)
+            PickerPill("Files", AccentCyan, Modifier.weight(1f), onPickFiles)
+            PickerPill("Folder", Color(0xFFA78BFA), Modifier.weight(1f), onPickFolder)
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                if (pickedFiles.isEmpty()) "No items selected" else "${pickedFiles.size} item(s) · ${fmtBytes(totalSelectedBytes)}",
+                color = if (pickedFiles.isEmpty()) TextMuted else Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = "tnum")
+            )
             Button(
-                onClick = onScan, enabled = pickedCount > 0, modifier = Modifier.weight(1f).height(54.dp),
-                shape = RoundedCornerShape(18.dp),
+                onClick = onScan,
+                enabled = pickedFiles.isNotEmpty(),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF081216))
-            ) { Text("Find Devices", fontWeight = FontWeight.Bold) }
+            ) {
+                Text("Find Devices", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
         }
-        Spacer(Modifier.height(14.dp))
-        Text(p2pState.status, fontSize = 13.sp, color = TextMuted)
-        if (p2pState.error.isNotEmpty()) {
-            Spacer(Modifier.height(4.dp))
-            Text(p2pState.error, fontSize = 13.sp, color = Color(0xFFF87171))
+        if (p2pState.status != "Idle" || p2pState.error.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                p2pState.error.ifEmpty { p2pState.status },
+                fontSize = 12.sp,
+                color = if (p2pState.error.isNotEmpty()) Color(0xFFF87171) else TextMuted
+            )
         }
-        Spacer(Modifier.height(14.dp))
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(p2pState.peers) { peer ->
-                Surface(
-                    shape = RoundedCornerShape(18.dp), color = CardDark,
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).clickable(enabled = pickedCount > 0) { onConnect(peer) }
-                ) {
-                    Row(modifier = Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(peer.deviceName.ifBlank { "Android Device" }, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                            Text("Tap to send via Wi-Fi Direct", color = TextMuted, fontSize = 12.sp)
+        Spacer(Modifier.height(10.dp))
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (p2pState.peers.isNotEmpty()) {
+                item {
+                    Text("Nearby Devices", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = AccentCyan, modifier = Modifier.padding(vertical = 2.dp))
+                }
+                items(p2pState.peers) { peer ->
+                    Surface(
+                        shape = RoundedCornerShape(16.dp), color = CardElevated,
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(enabled = pickedFiles.isNotEmpty()) { onConnect(peer) }
+                    ) {
+                        Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(peer.deviceName.ifBlank { "Android Device" }, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text("Tap to connect & send", color = TextMuted, fontSize = 12.sp)
+                            }
+                            Icon(Icons.AutoMirrored.Rounded.Send, null, tint = AccentCyan, modifier = Modifier.size(20.dp))
                         }
-                        Icon(Icons.AutoMirrored.Rounded.Send, null, tint = AccentCyan)
+                    }
+                }
+            }
+            if (pickedFiles.isNotEmpty()) {
+                item {
+                    Text("Queue", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextMuted, modifier = Modifier.padding(top = 6.dp, bottom = 2.dp))
+                }
+                items(pickedFiles, key = { it.uri.toString() }) { item ->
+                    val (label, color) = badgeFor(item)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(CardDark).padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = color.copy(alpha = 0.16f)) {
+                            Text(label, color = color, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp))
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(item.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+                            Text(fmtBytes(item.size), color = TextMuted, fontSize = 11.sp, style = TextStyle(fontFeatureSettings = "tnum"))
+                        }
+                        IconButton(onClick = { onRemoveFile(item.uri) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Close, "Remove", tint = TextMuted, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }
         }
         TextButton(onClick = { manualOpen = !manualOpen }) {
-            Text(if (manualOpen) "Hide manual IP" else "Same Wi-Fi / Manual IP fallback", color = TextMuted)
+            Text(if (manualOpen) "Hide manual IP" else "Same Wi-Fi / Manual IP fallback", color = TextMuted, fontSize = 13.sp)
         }
         if (manualOpen) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP (e.g. 192.168.49.1)") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp))
                 Button(
                     onClick = { onManualSend(host, TransferEngine.DEFAULT_PORT) },
-                    enabled = pickedCount > 0 && host.isNotBlank(),
+                    enabled = pickedFiles.isNotEmpty() && host.isNotBlank(),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = Color(0xFF061611))
                 ) { Text("Send") }
