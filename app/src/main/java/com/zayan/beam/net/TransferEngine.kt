@@ -299,7 +299,17 @@ object TransferEngine {
                         val fp = input.readUTF()
                         var lastDoneUri: String? = null
                         val key = "${fileName}_${fileSize}_$fp"
-                        _state.update { it.copy(currentFile = fileName) }
+                        val freeNow = availableStorageBytes()
+                        val safeFree = (freeNow - STORAGE_RESERVE_BYTES).coerceAtLeast(0L)
+                        _state.update { it.copy(currentFile = fileName, receiverFreeBytes = freeNow) }
+                        if (fileSize > safeFree) {
+                            output.writeLong(-1L)
+                            output.flush()
+                            totalBytes = (totalBytes - fileSize).coerceAtLeast(totalDone)
+                            doneList.add(FileEntry("$fileName (No space)", fileSize, false))
+                            _state.update { it.copy(files = doneList.toList(), totalBytes = totalBytes) }
+                            continue
+                        }
 
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             var outUri: Uri? = prefs.getString(key, null)?.let { Uri.parse(it) }
