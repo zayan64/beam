@@ -224,6 +224,7 @@ object TransferEngine {
                 etaSeconds = -1L, currentFile = "", files = emptyList(), error = ""
             )
         }
+        TransferService.start(context)
         val (wifiLock, wakeLock) = acquireLocks(context)
         try {
             val server = ServerSocket().apply {
@@ -444,6 +445,7 @@ object TransferEngine {
             _state.update { it.copy(mode = Mode.ERROR, error = "Invalid receiver IP ($target)") }
             return@withContext
         }
+        TransferService.start(context)
         val (wifiLock, wakeLock) = acquireLocks(context)
         try {
             val metas = uris.map { it to queryMeta(context, it) }

@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val ciVersionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 23
-val ciVersionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.3.0"
+val ciVersionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 25
+val ciVersionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.5.0"
 val ksPath = System.getenv("KEYSTORE_PATH")
 val hasKeystore = !ksPath.isNullOrBlank() && file(ksPath).exists()
 
