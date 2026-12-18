@@ -37,7 +37,7 @@ import java.security.MessageDigest
 
 enum class Mode { IDLE, WAITING, SENDING, RECEIVING, DONE, ERROR }
 
-data class FileEntry(val name: String, val size: Long, val done: Boolean = false)
+data class FileEntry(val name: String, val size: Long, val done: Boolean = false, val uriString: String? = null)
 
 data class TransferState(
     val mode: Mode = Mode.IDLE,
@@ -80,6 +80,16 @@ object TransferEngine {
     private fun availableStorageBytes(): Long {
         return runCatching { StatFs(Environment.getDataDirectory().path).availableBytes }
             .getOrDefault(Long.MAX_VALUE)
+    }
+
+    private fun isNoSpaceError(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        while (cur != null) {
+            val m = cur.message.orEmpty()
+            if (m.contains("ENOSPC", ignoreCase = true) || m.contains("No space left", ignoreCase = true)) return true
+            cur = cur.cause
+        }
+        return false
     }
 
     fun getLanIp(context: Context): String {
@@ -284,6 +294,7 @@ object TransferEngine {
                         val fileSize = input.readLong()
                         if (fileSize < 0L) throw IllegalArgumentException("Invalid file size")
                         val fp = input.readUTF()
+                        var lastDoneUri: String? = null
                         val key = "${fileName}_${fileSize}_$fp"
                         _state.update { it.copy(currentFile = fileName) }
 
@@ -359,6 +370,7 @@ object TransferEngine {
                                 }
                             }
                             prefs.edit().remove(key).apply()
+                            lastDoneUri = outUri.toString()
                             val finalizeUri = outUri
                             bgFinalizeScope.launch {
                                 runCatching {
@@ -426,7 +438,7 @@ object TransferEngine {
                             }
                         }
 
-                        doneList.add(FileEntry(fileName, fileSize, true))
+                        doneList.add(FileEntry(fileName, fileSize, true, lastDoneUri))
                         _state.update { it.copy(files = doneList.toList(), transferredBytes = totalDone) }
                     }
                     if (!cancelled) {
@@ -440,7 +452,10 @@ object TransferEngine {
                 }
             }
         } catch (e: Exception) {
-            if (!cancelled) _state.update { it.copy(mode = Mode.ERROR, error = e.message ?: "Receive failed") }
+            if (!cancelled) {
+                val msg = if (isNoSpaceError(e)) "Storage full on receiver (ENOSPC)" else (e.message ?: "Receive failed")
+                _state.update { it.copy(mode = Mode.ERROR, error = msg) }
+            }
         } finally {
             activeServer = null; activeSocket = null
             releaseLocks(wifiLock, wakeLock)
