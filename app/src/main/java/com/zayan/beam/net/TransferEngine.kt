@@ -1,10 +1,14 @@
 package com.zayan.beam.net
 
+import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -33,6 +37,9 @@ data class TransferState(
     val localIp: String = "0.0.0.0",
     val port: Int = 48210,
     val pin: String = "0000",
+    val hotspotActive: Boolean = false,
+    val hotspotSsid: String = "",
+    val hotspotPassword: String = "",
     val currentFile: String = "",
     val transferredBytes: Long = 0L,
     val totalBytes: Long = 0L,
@@ -54,6 +61,7 @@ object TransferEngine {
     @Volatile private var cancelled = false
     @Volatile private var activeServer: ServerSocket? = null
     @Volatile private var activeSocket: Socket? = null
+    private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
 
     fun getLocalIp(): String {
         return try {
@@ -69,10 +77,66 @@ object TransferEngine {
         _state.update { it.copy(localIp = getLocalIp()) }
     }
 
+    @SuppressLint("MissingPermission")
+    fun startHotspot(context: Context, onError: (String) -> Unit) {
+        if (hotspotReservation != null) return
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        try {
+            wm.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+                override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
+                    hotspotReservation = reservation
+                    val ssid: String
+                    val pass: String
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val cfg = reservation.softApConfiguration
+                        ssid = cfg.ssid ?: ""
+                        pass = cfg.passphrase ?: ""
+                    } else {
+                        @Suppress("DEPRECATION")
+                        val cfg = reservation.wifiConfiguration
+                        @Suppress("DEPRECATION")
+                        ssid = cfg?.SSID ?: ""
+                        @Suppress("DEPRECATION")
+                        pass = cfg?.preSharedKey ?: ""
+                    }
+                    _state.update {
+                        it.copy(
+                            hotspotActive = true,
+                            hotspotSsid = ssid,
+                            hotspotPassword = pass,
+                            localIp = getLocalIp()
+                        )
+                    }
+                }
+                override fun onStopped() {
+                    hotspotReservation = null
+                    _state.update {
+                        it.copy(hotspotActive = false, hotspotSsid = "", hotspotPassword = "", localIp = getLocalIp())
+                    }
+                }
+                override fun onFailed(reason: Int) {
+                    hotspotReservation = null
+                    onError("Hotspot failed (code $reason). Turn off mobile hotspot if it's on.")
+                }
+            }, Handler(Looper.getMainLooper()))
+        } catch (e: Exception) {
+            onError(e.message ?: "Hotspot permission denied")
+        }
+    }
+
+    fun stopHotspot() {
+        runCatching { hotspotReservation?.close() }
+        hotspotReservation = null
+        _state.update {
+            it.copy(hotspotActive = false, hotspotSsid = "", hotspotPassword = "", localIp = getLocalIp())
+        }
+    }
+
     fun cancel() {
         cancelled = true
         runCatching { activeSocket?.close() }
         runCatching { activeServer?.close() }
+        stopHotspot()
         _state.update {
             if (it.mode == Mode.DONE) it else it.copy(mode = Mode.IDLE, speedMbpsBytes = 0.0)
         }

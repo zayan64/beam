@@ -49,6 +49,8 @@ private fun fmtSpeed(bps: Double): String = String.format(Locale.US, "%.1f", bps
 fun BeamApp(
     pickedUris: List<Uri>,
     onPickFiles: () -> Unit,
+    onScanQr: ((String, Int, String) -> Unit) -> Unit,
+    onToggleHotspot: () -> Unit,
     onStartReceive: () -> Unit,
     onStartSend: (String, Int, String) -> Unit
 ) {
@@ -75,6 +77,7 @@ fun BeamApp(
                 )
                 Screen.RECEIVE -> ReceiveScreen(
                     state = state,
+                    onToggleHotspot = onToggleHotspot,
                     onBack = {
                         TransferEngine.cancel()
                         screen = Screen.HOME
@@ -84,6 +87,7 @@ fun BeamApp(
                     pickedCount = pickedUris.size,
                     onBack = { screen = Screen.HOME },
                     onPick = onPickFiles,
+                    onScan = onScanQr,
                     onGo = { host, port, pin -> onStartSend(host, port, pin) }
                 )
                 Screen.TRANSFER -> TransferScreen(
@@ -120,20 +124,8 @@ private fun HomeScreen(state: TransferState, onSend: () -> Unit, onReceive: () -
         }
         Spacer(Modifier.height(28.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            ActionCard(
-                title = "Send",
-                subtitle = "Pick files & push",
-                accent = AccentCyan,
-                modifier = Modifier.weight(1f).height(168.dp),
-                onClick = onSend
-            )
-            ActionCard(
-                title = "Receive",
-                subtitle = "Show QR & wait",
-                accent = AccentGreen,
-                modifier = Modifier.weight(1f).height(168.dp),
-                onClick = onReceive
-            )
+            ActionCard("Send", "Pick files & scan", AccentCyan, Modifier.weight(1f).height(168.dp), onSend)
+            ActionCard("Receive", "QR or Direct Hotspot", AccentGreen, Modifier.weight(1f).height(168.dp), onReceive)
         }
         Spacer(Modifier.height(28.dp))
         Text("Recent", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
@@ -175,8 +167,7 @@ private fun ActionCard(title: String, subtitle: String, accent: Color, modifier:
             ) {
                 Icon(
                     imageVector = if (title == "Send") Icons.AutoMirrored.Rounded.Send else Icons.Rounded.Add,
-                    contentDescription = title,
-                    tint = accent
+                    contentDescription = title, tint = accent
                 )
             }
             Column {
@@ -188,7 +179,7 @@ private fun ActionCard(title: String, subtitle: String, accent: Color, modifier:
 }
 
 @Composable
-private fun ReceiveScreen(state: TransferState, onBack: () -> Unit) {
+private fun ReceiveScreen(state: TransferState, onToggleHotspot: () -> Unit, onBack: () -> Unit) {
     val payload = "beam://${state.localIp}:${state.port}/${state.pin}"
     val qrBitmap = remember(payload) { QrUtil.generate(payload, 560) }
 
@@ -199,25 +190,44 @@ private fun ReceiveScreen(state: TransferState, onBack: () -> Unit) {
         }
         Spacer(Modifier.weight(1f))
         Surface(shape = RoundedCornerShape(28.dp), color = Color.White) {
-            Image(
-                bitmap = qrBitmap.asImageBitmap(),
-                contentDescription = "QR Code",
-                modifier = Modifier.size(260.dp).padding(16.dp)
-            )
+            Image(bitmap = qrBitmap.asImageBitmap(), contentDescription = "QR Code", modifier = Modifier.size(250.dp).padding(16.dp))
         }
-        Spacer(Modifier.height(24.dp))
-        Text("IP: ${state.localIp}  ·  Port: ${state.port}", fontSize = 15.sp, color = Color(0xFFD1D5DB))
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(18.dp))
+        Text("IP: ${state.localIp}  ·  Port: ${state.port}", fontSize = 14.sp, color = Color(0xFFD1D5DB))
         Text("PIN: ${state.pin}", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = AccentCyan,
             style = TextStyle(fontFeatureSettings = "tnum"))
-        Spacer(Modifier.height(10.dp))
-        Text("Waiting for sender on same Wi-Fi...", fontSize = 13.sp, color = TextMuted)
+        Spacer(Modifier.height(14.dp))
+        Button(
+            onClick = onToggleHotspot,
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (state.hotspotActive) AccentGreen else CardElevated,
+                contentColor = if (state.hotspotActive) Color(0xFF061611) else Color.White
+            )
+        ) {
+            Text(if (state.hotspotActive) "Direct Hotspot ON (Tap to stop)" else "Start Direct Hotspot")
+        }
+        if (state.hotspotActive && state.hotspotSsid.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Surface(shape = RoundedCornerShape(16.dp), color = CardDark) {
+                Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Wi-Fi: ${state.hotspotSsid}", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Pass: ${state.hotspotPassword}", color = TextMuted, fontSize = 13.sp)
+                }
+            }
+        }
         Spacer(Modifier.weight(1f))
     }
 }
 
 @Composable
-private fun SendScreen(pickedCount: Int, onBack: () -> Unit, onPick: () -> Unit, onGo: (String, Int, String) -> Unit) {
+private fun SendScreen(
+    pickedCount: Int,
+    onBack: () -> Unit,
+    onPick: () -> Unit,
+    onScan: ((String, Int, String) -> Unit) -> Unit,
+    onGo: (String, Int, String) -> Unit
+) {
     var host by remember { mutableStateOf("") }
     var port by remember { mutableStateOf(TransferEngine.DEFAULT_PORT.toString()) }
     var pin by remember { mutableStateOf("") }
@@ -227,21 +237,35 @@ private fun SendScreen(pickedCount: Int, onBack: () -> Unit, onPick: () -> Unit,
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
             Text("Send Files", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
         }
-        Spacer(Modifier.height(20.dp))
-        Button(
-            onClick = onPick,
-            modifier = Modifier.fillMaxWidth().height(56.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = CardElevated, contentColor = Color.White)
-        ) {
-            Icon(Icons.Rounded.Add, null)
-            Spacer(Modifier.width(8.dp))
-            Text(if (pickedCount == 0) "Select files" else "$pickedCount file(s) selected")
+        Spacer(Modifier.height(16.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(
+                onClick = onPick,
+                modifier = Modifier.weight(1f).height(54.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = CardElevated, contentColor = Color.White)
+            ) {
+                Text(if (pickedCount == 0) "Select files" else "$pickedCount selected")
+            }
+            Button(
+                onClick = {
+                    onScan { h, p, code ->
+                        host = h
+                        port = p.toString()
+                        pin = code
+                    }
+                },
+                modifier = Modifier.weight(1f).height(54.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = Color(0xFF061611))
+            ) {
+                Text("Scan QR", fontWeight = FontWeight.Bold)
+            }
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(18.dp))
         OutlinedTextField(
             value = host, onValueChange = { host = it },
-            label = { Text("Receiver IP (e.g. 192.168.29.10)") },
+            label = { Text("Receiver IP") },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp)
         )
