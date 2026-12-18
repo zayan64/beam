@@ -189,31 +189,7 @@ object TransferEngine {
         return hex(digest.digest(), 16)
     }
 
-    private fun hashUri(context: Context, uri: Uri): ByteArray {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(BUF_SIZE)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                digest.update(buf, 0, n)
-            }
-        } ?: throw IllegalStateException("Cannot verify received file")
-        return digest.digest()
-    }
 
-    private fun hashFile(file: File): ByteArray {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(BUF_SIZE)
-        FileInputStream(file).use { input ->
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                digest.update(buf, 0, n)
-            }
-        }
-        return digest.digest()
-    }
 
     private fun queryMeta(context: Context, uri: Uri): Triple<String, Long, String> {
         var name = "file_${System.currentTimeMillis()}"
@@ -368,7 +344,7 @@ object TransferEngine {
                                             if (now - lastTick >= 200_000_000L) {
                                                 val dt = (now - lastTick) / 1e9
                                                 val bps = (totalDone - bytesAtTick) / dt
-                                                val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
+                                                val eta = if (bps > 1) ((effectiveTotalBytes - totalDone) / bps).toLong() else -1L
                                                 lastTick = now; bytesAtTick = totalDone
                                                 _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
                                             }
@@ -582,27 +558,33 @@ object TransferEngine {
                     if (remaining > 0L) {
                         var seekedViaChannel = false
                         if (resumeOffset > 0L) {
-                            runCatching {
-                                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                                    FileInputStream(pfd.fileDescriptor).use { rawIn ->
-                                        rawIn.channel.position(resumeOffset)
-                                        seekedViaChannel = true
-                                        val input = BufferedInputStream(rawIn, BUF_SIZE)
-                                        while (remaining > 0 && !cancelled) {
-                                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                                            val n = input.read(buf, 0, toRead)
-                                            if (n < 0) throw IllegalStateException("Unexpected end of $name")
-                                            out.write(buf, 0, n)
-                                            inlineDigest.update(buf, 0, n)
-                                            remaining -= n
-                                            totalDone += n
-                                            val now = System.nanoTime()
-                                            if (now - lastTick >= 200_000_000L) {
-                                                val dt = (now - lastTick) / 1e9
-                                                val bps = (totalDone - bytesAtTick) / dt
-                                                val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
-                                                lastTick = now; bytesAtTick = totalDone
-                                                _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
+                            val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                            if (pfd != null) {
+                                pfd.use { fd ->
+                                    FileInputStream(fd.fileDescriptor).use { rawIn ->
+                                        val positioned = runCatching {
+                                            rawIn.channel.position(resumeOffset)
+                                            true
+                                        }.getOrDefault(false)
+                                        if (positioned) {
+                                            seekedViaChannel = true
+                                            val input = BufferedInputStream(rawIn, BUF_SIZE)
+                                            while (remaining > 0 && !cancelled) {
+                                                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                                val n = input.read(buf, 0, toRead)
+                                                if (n < 0) throw IllegalStateException("Unexpected end of $name")
+                                                out.write(buf, 0, n)
+                                                inlineDigest.update(buf, 0, n)
+                                                remaining -= n
+                                                totalDone += n
+                                                val now = System.nanoTime()
+                                                if (now - lastTick >= 200_000_000L) {
+                                                    val dt = (now - lastTick) / 1e9
+                                                    val bps = (totalDone - bytesAtTick) / dt
+                                                    val eta = if (bps > 1) ((effectiveTotalBytes - totalDone) / bps).toLong() else -1L
+                                                    lastTick = now; bytesAtTick = totalDone
+                                                    _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
+                                                }
                                             }
                                         }
                                     }
@@ -631,7 +613,7 @@ object TransferEngine {
                                     if (now - lastTick >= 200_000_000L) {
                                         val dt = (now - lastTick) / 1e9
                                         val bps = (totalDone - bytesAtTick) / dt
-                                        val eta = if (bps > 1) ((totalBytes - totalDone) / bps).toLong() else -1L
+                                        val eta = if (bps > 1) ((effectiveTotalBytes - totalDone) / bps).toLong() else -1L
                                         lastTick = now; bytesAtTick = totalDone
                                         _state.update { it.copy(transferredBytes = totalDone, speedBps = bps, etaSeconds = eta) }
                                     }
