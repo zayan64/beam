@@ -256,6 +256,15 @@ private fun ReceiveScreen(state: TransferState, p2pState: P2pState, onBack: () -
                     Spacer(Modifier.height(4.dp))
                     Text("Same Wi-Fi: ${state.lanIp}:${state.port}", fontSize = 13.sp, color = TextMuted)
                 }
+                if (state.receiverFreeBytes >= 0L) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Free space: ${fmtBytes(state.receiverFreeBytes)}",
+                        fontSize = 13.sp,
+                        color = AccentGreen,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
+                }
             }
         }
         Spacer(Modifier.weight(1f))
@@ -480,6 +489,15 @@ private fun TransferScreen(state: TransferState, p2pState: P2pState, onRetry: ()
                 if (state.currentFile.isNotEmpty() && !isDone) {
                     Spacer(Modifier.height(8.dp))
                     Text(state.currentFile, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                }
+                if (state.receiverFreeBytes >= 0L && !isDone) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Receiver free: ${fmtBytes(state.receiverFreeBytes)}",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
                 }
             }
         }

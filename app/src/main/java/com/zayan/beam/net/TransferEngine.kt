@@ -50,6 +50,7 @@ data class TransferState(
     val etaSeconds: Long = -1L,
     val files: List<FileEntry> = emptyList(),
     val recent: List<FileEntry> = emptyList(),
+    val receiverFreeBytes: Long = -1L,
     val error: String = ""
 )
 
@@ -59,7 +60,7 @@ object TransferEngine {
     const val DEFAULT_PORT = 48210
     private const val PROTO_MAGIC_0 = 0x42.toByte() // 'B'
     private const val PROTO_MAGIC_1 = 0x4D.toByte() // 'M'
-    private const val PROTO_VERSION = 3.toByte()
+    private const val PROTO_VERSION = 4.toByte()
     private const val PREFS_NAME = "beam_resume"
     private const val BUF_SIZE = 1024 * 1024
     private const val SOCK_BUF = 4 * 1024 * 1024
@@ -67,6 +68,7 @@ object TransferEngine {
     private const val READ_TIMEOUT_MS = 25_000
     private const val MAX_NAME_BYTES = 1024
     private const val MAX_FILES = 10_000
+    private const val STORAGE_RESERVE_BYTES = 100L * 1024L * 1024L
 
     private val _state = MutableStateFlow(TransferState())
     val state: StateFlow<TransferState> = _state.asStateFlow()
@@ -74,6 +76,11 @@ object TransferEngine {
     @Volatile private var cancelled = false
     @Volatile private var activeServer: ServerSocket? = null
     @Volatile private var activeSocket: Socket? = null
+
+    private fun availableStorageBytes(): Long {
+        return runCatching { StatFs(Environment.getDataDirectory().path).availableBytes }
+            .getOrDefault(Long.MAX_VALUE)
+    }
 
     fun getLanIp(context: Context): String {
         return try {
@@ -221,7 +228,8 @@ object TransferEngine {
             it.copy(
                 mode = Mode.WAITING, lanIp = getLanIp(context), port = DEFAULT_PORT,
                 transferredBytes = 0L, totalBytes = 0L, speedBps = 0.0,
-                etaSeconds = -1L, currentFile = "", files = emptyList(), error = ""
+                etaSeconds = -1L, currentFile = "", files = emptyList(),
+                receiverFreeBytes = availableStorageBytes(), error = ""
             )
         }
         TransferService.start(context)
@@ -247,15 +255,16 @@ object TransferEngine {
                     val m1 = input.readByte()
                     val ver = input.readByte()
                     if (m0 != PROTO_MAGIC_0 || m1 != PROTO_MAGIC_1 || ver != PROTO_VERSION) {
-                        throw IllegalArgumentException("Update Beam on both devices to v2.3+")
+                        throw IllegalArgumentException("Update Beam on both devices to v2.6+")
                     }
 
                     val totalFiles = input.readInt()
-                    val totalBytes = input.readLong()
+                    var totalBytes = input.readLong()
                     if (totalFiles !in 1..MAX_FILES || totalBytes < 0L) throw IllegalArgumentException("Invalid header")
-                    val availBytes = runCatching { StatFs(Environment.getDataDirectory().path).availableBytes }.getOrDefault(Long.MAX_VALUE)
-                    if (totalBytes > availBytes) throw IllegalStateException("Not enough storage space")
-                    _state.update { it.copy(mode = Mode.RECEIVING, totalBytes = totalBytes) }
+                    val initialFree = availableStorageBytes()
+                    output.writeLong(initialFree)
+                    output.flush()
+                    _state.update { it.copy(mode = Mode.RECEIVING, totalBytes = totalBytes, receiverFreeBytes = initialFree) }
 
                     val buf = ByteArray(BUF_SIZE)
                     val expectedHash = ByteArray(32)
@@ -488,6 +497,9 @@ object TransferEngine {
                 out.writeInt(metas.size)
                 out.writeLong(totalBytes)
                 out.flush()
+                val rxFree = inputAck.readLong()
+                var effectiveTotalBytes = totalBytes
+                _state.update { it.copy(receiverFreeBytes = rxFree) }
 
                 val buf = ByteArray(BUF_SIZE)
                 var totalDone = 0L
@@ -505,7 +517,14 @@ object TransferEngine {
                     out.writeUTF(fp)
                     out.flush()
 
-                    val resumeOffset = inputAck.readLong().coerceIn(0L, size)
+                    val rawOffset = inputAck.readLong()
+                    if (rawOffset == -1L) {
+                        effectiveTotalBytes = (effectiveTotalBytes - size).coerceAtLeast(totalDone)
+                        entries[idx] = entries[idx].copy(name = "$name (No space)", done = false)
+                        _state.update { it.copy(files = entries.toList(), totalBytes = effectiveTotalBytes) }
+                        return@forEachIndexed
+                    }
+                    val resumeOffset = rawOffset.coerceIn(0L, size)
                     totalDone += resumeOffset
                     bytesAtTick = totalDone
 
