@@ -299,17 +299,7 @@ object TransferEngine {
                         val fp = input.readUTF()
                         var lastDoneUri: String? = null
                         val key = "${fileName}_${fileSize}_$fp"
-                        val freeNow = availableStorageBytes()
-                        val safeFree = (freeNow - STORAGE_RESERVE_BYTES).coerceAtLeast(0L)
-                        _state.update { it.copy(currentFile = fileName, receiverFreeBytes = freeNow) }
-                        if (fileSize > safeFree) {
-                            output.writeLong(-1L)
-                            output.flush()
-                            totalBytes = (totalBytes - fileSize).coerceAtLeast(totalDone)
-                            doneList.add(FileEntry("$fileName (No space)", fileSize, false))
-                            _state.update { it.copy(files = doneList.toList(), totalBytes = totalBytes) }
-                            continue
-                        }
+                        _state.update { it.copy(currentFile = fileName) }
 
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             var outUri: Uri? = prefs.getString(key, null)?.let { Uri.parse(it) }
@@ -338,6 +328,22 @@ object TransferEngine {
                                 prefs.edit().putString(key, outUri.toString()).apply()
                             }
 
+                            val freeNow29 = availableStorageBytes()
+                            val safeFree29 = (freeNow29 - STORAGE_RESERVE_BYTES).coerceAtLeast(0L)
+                            val needed29 = (fileSize - existingOffset).coerceAtLeast(0L)
+                            _state.update { it.copy(receiverFreeBytes = freeNow29) }
+                            if (needed29 > safeFree29) {
+                                if (existingOffset == 0L) {
+                                    runCatching { context.contentResolver.delete(outUri, null, null) }
+                                    prefs.edit().remove(key).apply()
+                                }
+                                output.writeLong(-1L)
+                                output.flush()
+                                totalBytes = (totalBytes - fileSize).coerceAtLeast(totalDone)
+                                doneList.add(FileEntry("$fileName (No space)", fileSize, false))
+                                _state.update { it.copy(files = doneList.toList(), totalBytes = totalBytes) }
+                                continue
+                            }
                             output.writeLong(existingOffset)
                             output.flush()
                             totalDone += existingOffset
@@ -400,6 +406,18 @@ object TransferEngine {
                             if (existingOffset > fileSize) {
                                 partFile.delete()
                                 existingOffset = 0L
+                            }
+                            val freeNowLegacy = availableStorageBytes()
+                            val safeFreeLegacy = (freeNowLegacy - STORAGE_RESERVE_BYTES).coerceAtLeast(0L)
+                            val neededLegacy = (fileSize - existingOffset).coerceAtLeast(0L)
+                            _state.update { it.copy(receiverFreeBytes = freeNowLegacy) }
+                            if (neededLegacy > safeFreeLegacy) {
+                                output.writeLong(-1L)
+                                output.flush()
+                                totalBytes = (totalBytes - fileSize).coerceAtLeast(totalDone)
+                                doneList.add(FileEntry("$fileName (No space)", fileSize, false))
+                                _state.update { it.copy(files = doneList.toList(), totalBytes = totalBytes) }
+                                continue
                             }
                             output.writeLong(existingOffset)
                             output.flush()
