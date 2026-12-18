@@ -76,6 +76,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+
+    private fun maybeRequestNotifPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
         if (results.values.all { it }) pendingAction?.invoke()
         else Toast.makeText(this, "Permissions are required for offline transfers", Toast.LENGTH_LONG).show()
@@ -171,6 +181,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         p2p = WifiDirectManager(this)
         p2p.register()
+        maybeRequestNotifPermission()
         handleShareIntent(intent)
         setContent {
             val p2pState by p2p.state.collectAsState()
@@ -188,8 +199,10 @@ class MainActivity : ComponentActivity() {
                     onClearFiles = { picked.clear() },
                     onStartReceive = {
                         ensureWifiEnabled()
-                        withPermissions(needWriteStorage = true) { p2p.startGroup() }
-                        lifecycleScope.launch { TransferEngine.startReceive(applicationContext) }
+                        withPermissions(needWriteStorage = true) {
+                            p2p.startGroup()
+                            lifecycleScope.launch { TransferEngine.startReceive(applicationContext) }
+                        }
                     },
                     onStartScan = {
                         if (ensureWifiEnabled()) {

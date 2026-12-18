@@ -40,15 +40,15 @@ jobs:
         run: gradle assembleRelease --no-daemon
       - name: Package APK & Checksum
         run: |
-          APK="beam-v${VERSION_NAME}-arm64.apk"
+          APK="beam-v${VERSION_NAME}-universal.apk"
           cp app/build/outputs/apk/release/app-release.apk "$APK"
           sha256sum "$APK" > "${APK}.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: beam-v${{ env.VERSION_NAME }}-arm64
+          name: beam-v${{ env.VERSION_NAME }}-universal
           path: |
-            beam-v*-arm64.apk
-            beam-v*-arm64.apk.sha256
+            beam-v*-universal.apk
+            beam-v*-universal.apk.sha256
       - name: Publish GitHub Release on v* tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -56,5 +56,5 @@ jobs:
           name: Beam v${{ env.VERSION_NAME }}
           generate_release_notes: true
           files: |
-            beam-v*-arm64.apk
-            beam-v*-arm64.apk.sha256
+            beam-v*-universal.apk
+            beam-v*-universal.apk.sha256
