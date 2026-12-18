@@ -1,13 +1,13 @@
 package com.zayan.beam.net
-import android.net.wifi.WifiManager
-import android.net.wifi.WifiInfo
-import android.net.ConnectivityManager
 
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -25,6 +25,8 @@ data class P2pState(
     val isConnected: Boolean = false,
     val isGroupOwner: Boolean = false,
     val groupOwnerIp: String? = null,
+    val groupFreqMhz: Int = -1,
+    val routerFreqMhz: Int = -1,
     val error: String = ""
 )
 
@@ -55,13 +57,26 @@ class WifiDirectManager(private val context: Context) {
                                     isConnected = true,
                                     isGroupOwner = info.isGroupOwner,
                                     groupOwnerIp = ip,
+                                    routerFreqMhz = currentRouterFrequencyMhz(),
                                     status = if (info.isGroupOwner) "Peer connected" else "Connected to $ip",
                                     error = ""
                                 )
                             }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                manager.requestGroupInfo(channel) { group ->
+                                    if (group != null) {
+                                        _state.update { it.copy(groupFreqMhz = group.frequency) }
+                                    }
+                                }
+                            }
                         } else {
                             _state.update {
-                                it.copy(isConnected = false, isGroupOwner = false, groupOwnerIp = null)
+                                it.copy(
+                                    isConnected = false,
+                                    isGroupOwner = false,
+                                    groupOwnerIp = null,
+                                    groupFreqMhz = -1
+                                )
                             }
                         }
                     }
@@ -91,27 +106,102 @@ class WifiDirectManager(private val context: Context) {
         registered = false
     }
 
+    fun currentRouterFrequencyMhz(): Int {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+                val info = caps?.transportInfo as? WifiInfo
+                info?.frequency ?: -1
+            } else {
+                @Suppress("DEPRECATION")
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                wm?.connectionInfo?.frequency ?: -1
+            }
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    private fun isValidFreq(freq: Int): Boolean =
+        freq in 2412..2484 || freq in 5170..5885 || freq in 5925..7125
+
     @SuppressLint("MissingPermission")
-    fun startGroup() {
-        _state.update { it.copy(status = "Creating Wi-Fi Direct group...", error = "") }
+    fun startGroup(preferredFreqMhz: Int = -1) {
+        _state.update {
+            it.copy(
+                status = "Creating Wi-Fi Direct group...",
+                routerFreqMhz = currentRouterFrequencyMhz(),
+                error = ""
+            )
+        }
         manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() = createGroupNow()
-            override fun onFailure(reason: Int) = createGroupNow()
+            override fun onSuccess() = createGroupNow(preferredFreqMhz)
+            override fun onFailure(reason: Int) = createGroupNow(preferredFreqMhz)
         })
     }
 
     @SuppressLint("MissingPermission")
-    private fun createGroupNow() {
-        manager.createGroup(channel, object : WifiP2pManager.ActionListener {
+    private fun createGroupNow(preferredFreqMhz: Int = -1) {
+        val listener = object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 _state.update {
-                    it.copy(status = "Waiting for sender (Wi-Fi Direct ready)", isGroupOwner = true, groupOwnerIp = "192.168.49.1", error = "")
+                    it.copy(
+                        status = "Waiting for sender (Wi-Fi Direct ready)",
+                        isGroupOwner = true,
+                        groupOwnerIp = "192.168.49.1",
+                        error = ""
+                    )
                 }
             }
             override fun onFailure(reason: Int) {
-                _state.update { it.copy(error = "Wi-Fi Direct group failed (code $reason). Ensure Wi-Fi toggle is ON.") }
+                _state.update {
+                    it.copy(error = "Wi-Fi Direct group failed (code $reason). Ensure Wi-Fi toggle is ON.")
+                }
             }
-        })
+        }
+        createGroupWithScc(listener, preferredFreqMhz)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createGroupWithScc(
+        listener: WifiP2pManager.ActionListener,
+        preferredFreqMhz: Int = -1
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val freq = if (isValidFreq(preferredFreqMhz)) preferredFreqMhz else currentRouterFrequencyMhz()
+            if (isValidFreq(freq)) {
+                try {
+                    val sccCfg = WifiP2pConfig.Builder()
+                        .setGroupOperatingFrequency(freq)
+                        .build()
+                    manager.createGroup(channel, sccCfg, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() = listener.onSuccess()
+                        override fun onFailure(reason: Int) = createGroup5GhzOrDefault(listener)
+                    })
+                    return
+                } catch (_: Throwable) {}
+            }
+        }
+        createGroup5GhzOrDefault(listener)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createGroup5GhzOrDefault(listener: WifiP2pManager.ActionListener) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val bandCfg = WifiP2pConfig.Builder()
+                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+                    .build()
+                manager.createGroup(channel, bandCfg, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() = listener.onSuccess()
+                    override fun onFailure(reason: Int) = manager.createGroup(channel, listener)
+                })
+                return
+            } catch (_: Throwable) {}
+        }
+        manager.createGroup(channel, listener)
     }
 
     @SuppressLint("MissingPermission")
@@ -149,66 +239,5 @@ class WifiDirectManager(private val context: Context) {
         runCatching { manager.stopPeerDiscovery(channel, null) }
         runCatching { manager.removeGroup(channel, null) }
         _state.update { P2pState() }
-    }
-
-    private fun currentRouterFrequencyMhz(): Int {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-                val info = caps?.transportInfo as? WifiInfo
-                info?.frequency ?: -1
-            } else {
-                @Suppress("DEPRECATION")
-                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                @Suppress("DEPRECATION")
-                wm?.connectionInfo?.frequency ?: -1
-            }
-        } catch (_: Throwable) {
-            -1
-        }
-    }
-
-    private fun createGroupWithScc(
-        mgr: WifiP2pManager,
-        ch: WifiP2pManager.Channel,
-        listener: WifiP2pManager.ActionListener
-    ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val freq = currentRouterFrequencyMhz()
-            if (freq in 2412..2484 || freq in 5170..5885 || freq in 5925..7125) {
-                try {
-                    val sccCfg = WifiP2pConfig.Builder()
-                        .setGroupOperatingFrequency(freq)
-                        .build()
-                    mgr.createGroup(ch, sccCfg, object : WifiP2pManager.ActionListener {
-                        override fun onSuccess() = listener.onSuccess()
-                        override fun onFailure(reason: Int) = createGroup5GhzOrDefault(mgr, ch, listener)
-                    })
-                    return
-                } catch (_: Throwable) {}
-            }
-        }
-        createGroup5GhzOrDefault(mgr, ch, listener)
-    }
-
-    private fun createGroup5GhzOrDefault(
-        mgr: WifiP2pManager,
-        ch: WifiP2pManager.Channel,
-        listener: WifiP2pManager.ActionListener
-    ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val bandCfg = WifiP2pConfig.Builder()
-                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
-                    .build()
-                mgr.createGroup(ch, bandCfg, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() = listener.onSuccess()
-                    override fun onFailure(reason: Int) = createGroupWithScc(mgr, ch, listener)
-                })
-                return
-            } catch (_: Throwable) {}
-        }
-        createGroupWithScc(mgr, ch, listener)
     }
 }

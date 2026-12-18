@@ -395,10 +395,12 @@ object TransferEngine {
                             if (cancelled) return@withContext
 
                             input.readFully(expectedHash)
-                            val actualHash = inlineDigest?.digest() ?: hashFile(partFile)
-                            if (!actualHash.contentEquals(expectedHash)) {
-                                partFile.delete()
-                                throw IllegalStateException("Checksum mismatch on $fileName")
+                            if (inlineDigest != null) {
+                                val actualHash = inlineDigest.digest()
+                                if (!actualHash.contentEquals(expectedHash)) {
+                                    partFile.delete()
+                                    throw IllegalStateException("Checksum mismatch on $fileName")
+                                }
                             }
                             var finalFile = File(dir, fileName)
                             if (finalFile.exists()) finalFile = File(dir, "${System.currentTimeMillis()}_$fileName")
@@ -573,40 +575,5 @@ object TransferEngine {
             activeSocket = null
             releaseLocks(wifiLock, wakeLock)
         }
-    }
-
-    private data class PerfLocks(
-        val wifiLock: WifiManager.WifiLock?,
-        val wakeLock: PowerManager.WakeLock?
-    )
-
-    private fun acquirePerfLocks(context: Context): PerfLocks {
-        val appCtx = context.applicationContext
-        val wifiLock = runCatching {
-            val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wm?.createWifiLock(mode, "beam:transfer")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }.getOrNull()
-        val wakeLock = runCatching {
-            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "beam:transfer")?.apply {
-                setReferenceCounted(false)
-                acquire(30 * 60 * 1000L)
-            }
-        }.getOrNull()
-        return PerfLocks(wifiLock, wakeLock)
-    }
-
-    private fun releasePerfLocks(locks: PerfLocks) {
-        runCatching { if (locks.wifiLock?.isHeld == true) locks.wifiLock.release() }
-        runCatching { if (locks.wakeLock?.isHeld == true) locks.wakeLock.release() }
     }
 }
