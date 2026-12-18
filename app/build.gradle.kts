@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val ciVersionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 20
-val ciVersionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.0.0"
+val ciVersionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 21
+val ciVersionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.1.0"
 val ksPath = System.getenv("KEYSTORE_PATH")
 val hasKeystore = !ksPath.isNullOrBlank() && file(ksPath).exists()
 
@@ -14,11 +14,11 @@ android {
     compileSdk = 35
     defaultConfig {
         applicationId = "com.zayan.beam"
-        minSdk = 29
+        minSdk = 24
         targetSdk = 35
         versionCode = ciVersionCode
         versionName = ciVersionName
-        ndk { abiFilters += "arm64-v8a" }
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     signingConfigs {
         if (hasKeystore) {

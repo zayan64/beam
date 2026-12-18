@@ -2,10 +2,12 @@ package com.zayan.beam.net
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
 import android.provider.MediaStore
@@ -20,6 +22,8 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -63,6 +67,7 @@ object TransferEngine {
     fun getLanIp(context: Context): String {
         return try {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            @Suppress("DEPRECATION")
             val nets = listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()
             for (net in nets.distinct()) {
                 val caps = cm.getNetworkCapabilities(net) ?: continue
@@ -99,7 +104,13 @@ object TransferEngine {
     private fun acquireLocks(context: Context): Pair<WifiManager.WifiLock?, PowerManager.WakeLock?> {
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "beam:wifi").apply {
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        val wifiLock = wm.createWifiLock(mode, "beam:wifi").apply {
             setReferenceCounted(false)
             runCatching { acquire() }
         }
@@ -152,6 +163,7 @@ object TransferEngine {
         }
         val (wifiLock, wakeLock) = acquireLocks(context)
         var currentUri: Uri? = null
+        var currentLegacyFile: File? = null
         try {
             val server = ServerSocket().apply {
                 reuseAddress = true
@@ -190,17 +202,8 @@ object TransferEngine {
                         if (fileSize < 0L) throw IllegalArgumentException("Invalid file size")
                         _state.update { it.copy(currentFile = fileName) }
 
-                        val values = ContentValues().apply {
-                            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Beam")
-                            put(MediaStore.Downloads.IS_PENDING, 1)
-                        }
-                        val outUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                            ?: throw IllegalStateException("Cannot create output file")
-                        currentUri = outUri
                         val digest = MessageDigest.getInstance("SHA-256")
-                        context.contentResolver.openOutputStream(outUri)?.use { rawOut ->
-                            val out = BufferedOutputStream(rawOut, BUF_SIZE)
+                        val copyLoop: (BufferedOutputStream) -> Unit = { out ->
                             var remaining = fileSize
                             while (remaining > 0 && !cancelled) {
                                 val toRead = minOf(buf.size.toLong(), remaining).toInt()
@@ -220,23 +223,51 @@ object TransferEngine {
                                 }
                             }
                             out.flush()
-                        } ?: throw IllegalStateException("Cannot open output stream")
+                        }
 
-                        if (cancelled) {
-                            context.contentResolver.delete(outUri, null, null)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Beam")
+                                put(MediaStore.Downloads.IS_PENDING, 1)
+                            }
+                            val outUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                ?: throw IllegalStateException("Cannot create output file")
+                            currentUri = outUri
+                            context.contentResolver.openOutputStream(outUri)?.use { raw ->
+                                BufferedOutputStream(raw, BUF_SIZE).use { copyLoop(it) }
+                            } ?: throw IllegalStateException("Cannot open output stream")
+                            if (cancelled) {
+                                context.contentResolver.delete(outUri, null, null); currentUri = null; return@withContext
+                            }
+                            input.readFully(expectedHash)
+                            if (!digest.digest().contentEquals(expectedHash)) {
+                                context.contentResolver.delete(outUri, null, null); currentUri = null
+                                throw IllegalStateException("Checksum mismatch on $fileName")
+                            }
+                            values.clear(); values.put(MediaStore.Downloads.IS_PENDING, 0)
+                            context.contentResolver.update(outUri, values, null, null)
                             currentUri = null
-                            return@withContext
+                        } else {
+                            @Suppress("DEPRECATION")
+                            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Beam")
+                            if (!dir.exists()) dir.mkdirs()
+                            var targetFile = File(dir, fileName)
+                            if (targetFile.exists()) targetFile = File(dir, "${System.currentTimeMillis()}_$fileName")
+                            currentLegacyFile = targetFile
+                            BufferedOutputStream(FileOutputStream(targetFile), BUF_SIZE).use { copyLoop(it) }
+                            if (cancelled) {
+                                targetFile.delete(); currentLegacyFile = null; return@withContext
+                            }
+                            input.readFully(expectedHash)
+                            if (!digest.digest().contentEquals(expectedHash)) {
+                                targetFile.delete(); currentLegacyFile = null
+                                throw IllegalStateException("Checksum mismatch on $fileName")
+                            }
+                            MediaScannerConnection.scanFile(context, arrayOf(targetFile.absolutePath), null, null)
+                            currentLegacyFile = null
                         }
-                        input.readFully(expectedHash)
-                        if (!digest.digest().contentEquals(expectedHash)) {
-                            context.contentResolver.delete(outUri, null, null)
-                            currentUri = null
-                            throw IllegalStateException("Checksum mismatch on $fileName")
-                        }
-                        values.clear()
-                        values.put(MediaStore.Downloads.IS_PENDING, 0)
-                        context.contentResolver.update(outUri, values, null, null)
-                        currentUri = null
+
                         doneList.add(FileEntry(fileName, fileSize, true))
                         _state.update { it.copy(files = doneList.toList(), transferredBytes = totalDone) }
                     }
@@ -252,6 +283,7 @@ object TransferEngine {
             }
         } catch (e: Exception) {
             currentUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            currentLegacyFile?.let { runCatching { it.delete() } }
             if (!cancelled) _state.update { it.copy(mode = Mode.ERROR, error = e.message ?: "Receive failed") }
         } finally {
             activeServer = null; activeSocket = null
