@@ -1,4 +1,9 @@
 package com.zayan.beam.ui
+import android.view.WindowManager
+import android.provider.Settings
+import android.os.Build
+import android.content.Intent
+import android.app.Activity
 
 import android.net.Uri
 import android.net.wifi.p2p.WifiP2pDevice
@@ -151,6 +156,13 @@ fun BeamApp(
                 )
                 Screen.TRANSFER -> TransferScreen(
                     state = state,
+                    p2pState = p2pState,
+                    onRetry = {
+                        val ip = p2pState.groupOwnerIp
+                        if (!ip.isNullOrBlank() && pickedFiles.isNotEmpty()) {
+                            onStartSend(ip, TransferEngine.DEFAULT_PORT)
+                        }
+                    },
                     onClose = {
                         TransferEngine.cancel()
                         onStopP2p()
@@ -390,18 +402,66 @@ private fun SendScreen(
 }
 
 @Composable
-private fun TransferScreen(state: TransferState, onClose: () -> Unit) {
+private fun TransferScreen(state: TransferState, p2pState: P2pState, onRetry: () -> Unit, onClose: () -> Unit) {
     val rawProgress = if (state.totalBytes > 0) (state.transferredBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f) else 0f
     val progress by animateFloatAsState(targetValue = rawProgress, label = "progress")
     val isDone = state.mode == Mode.DONE
     val isError = state.mode == Mode.ERROR
+    val ctx = LocalContext.current
+    val keepOn = state.mode == Mode.SENDING || state.mode == Mode.RECEIVING
+    DisposableEffect(keepOn) {
+        val window = (ctx as? Activity)?.window
+        if (keepOn) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(when { isDone -> "Complete"; isError -> "Error"; state.mode == Mode.SENDING -> "Sending"; else -> "Receiving" }, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
             IconButton(onClick = onClose) { Icon(if (isDone) Icons.Rounded.Check else Icons.Rounded.Close, "Close", tint = Color.White) }
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(14.dp))
+        if (p2pState.groupFreqMhz > 0) {
+            val is5g = p2pState.groupFreqMhz >= 5000
+            val bandLabel = if (is5g) "5 GHz" else "2.4 GHz"
+            val mismatch = p2pState.routerFreqMhz > 0 && p2pState.routerFreqMhz != p2pState.groupFreqMhz
+            val pillColor = if (mismatch || !is5g) Color(0xFFF59E0B) else AccentGreen
+            val text = buildString {
+                append("P2P: $bandLabel (${p2pState.groupFreqMhz} MHz)")
+                if (mismatch) append(" · Router on ${p2pState.routerFreqMhz} MHz")
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Surface(shape = CircleShape, color = pillColor.copy(alpha = 0.14f)) {
+                    Text(
+                        text,
+                        color = pillColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+                if (p2pState.routerFreqMhz in 2412..2484 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    Surface(
+                        shape = CircleShape,
+                        color = CardElevated,
+                        modifier = Modifier.clip(CircleShape).clickable {
+                            runCatching { ctx.startActivity(Intent(Settings.Panel.ACTION_WIFI)) }
+                        }
+                    ) {
+                        Text(
+                            "Pause Wi-Fi",
+                            color = AccentCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
         Surface(shape = RoundedCornerShape(28.dp), color = CardDark, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(24.dp)) {
                 Text(
@@ -435,6 +495,13 @@ private fun TransferScreen(state: TransferState, onClose: () -> Unit) {
             }
         }
         Spacer(Modifier.height(14.dp))
+        if (isError && !p2pState.isGroupOwner && !p2pState.groupOwnerIp.isNullOrBlank()) {
+            Button(
+                onClick = onRetry, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF081216))
+            ) { Text("Retry Transfer", fontWeight = FontWeight.Bold) }
+            Spacer(Modifier.height(10.dp))
+        }
         Button(
             onClick = onClose, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(18.dp),
             colors = ButtonDefaults.buttonColors(containerColor = if (isDone) AccentGreen else CardElevated, contentColor = if (isDone) Color(0xFF061611) else Color.White)

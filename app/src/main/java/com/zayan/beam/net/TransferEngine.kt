@@ -1,4 +1,5 @@
 package com.zayan.beam.net
+import android.os.StatFs
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CoroutineScope
@@ -251,6 +252,8 @@ object TransferEngine {
                     val totalFiles = input.readInt()
                     val totalBytes = input.readLong()
                     if (totalFiles !in 1..MAX_FILES || totalBytes < 0L) throw IllegalArgumentException("Invalid header")
+                    val availBytes = runCatching { StatFs(Environment.getDataDirectory().path).availableBytes }.getOrDefault(Long.MAX_VALUE)
+                    if (totalBytes > availBytes) throw IllegalStateException("Not enough storage space")
                     _state.update { it.copy(mode = Mode.RECEIVING, totalBytes = totalBytes) }
 
                     val buf = ByteArray(BUF_SIZE)
@@ -452,9 +455,24 @@ object TransferEngine {
                     speedBps = 0.0, etaSeconds = -1L, files = entries.toList(), currentFile = "", error = ""
                 )
             }
-            val sock = Socket()
+            var connectedSock: Socket? = null
+            var lastConnErr: Exception? = null
+            val deadline = System.currentTimeMillis() + 6_000L
+            while (!cancelled && connectedSock == null) {
+                val candidate = Socket()
+                try {
+                    activeSocket = candidate
+                    candidate.connect(InetSocketAddress(target, port), 3_000)
+                    connectedSock = candidate
+                } catch (e: Exception) {
+                    lastConnErr = e
+                    runCatching { candidate.close() }
+                    if (System.currentTimeMillis() >= deadline) break
+                    Thread.sleep(500L)
+                }
+            }
+            val sock = connectedSock ?: throw (lastConnErr ?: IllegalStateException("Connection timed out"))
             activeSocket = sock
-            sock.connect(InetSocketAddress(target, port), CONNECT_TIMEOUT_MS)
             sock.use { s ->
                 s.tcpNoDelay = true
                 s.soTimeout = READ_TIMEOUT_MS
