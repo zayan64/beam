@@ -3,6 +3,8 @@ package com.zayan.beam.net
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -111,7 +113,7 @@ object TransferEngine {
                 if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
                 val lp = cm.getLinkProperties(net) ?: continue
                 val gw = lp.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
-                    ?: lp.dhcpServerAddress?.hostAddress
+                    ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) lp.dhcpServerAddress?.hostAddress else null
                 if (!gw.isNullOrBlank() && gw != "0.0.0.0") return gw
             }
             null

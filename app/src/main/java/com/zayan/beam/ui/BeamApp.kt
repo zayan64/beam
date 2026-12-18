@@ -21,6 +21,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -236,6 +237,7 @@ private fun SendScreen(
     var host by remember { mutableStateOf("") }
     var port by remember { mutableStateOf(TransferEngine.DEFAULT_PORT.toString()) }
     var pin by remember { mutableStateOf("") }
+    val context = LocalContext.current
 
     LaunchedEffect(scannedTarget) {
         if (scannedTarget != null) {
