@@ -1,4 +1,5 @@
 package com.zayan.beam.net
+import java.util.concurrent.atomic.AtomicBoolean
 import android.os.StatFs
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
@@ -74,6 +75,7 @@ object TransferEngine {
     val state: StateFlow<TransferState> = _state.asStateFlow()
 
     @Volatile private var cancelled = false
+    private val running = AtomicBoolean(false)
     @Volatile private var activeServer: ServerSocket? = null
     @Volatile private var activeSocket: Socket? = null
 
@@ -232,6 +234,7 @@ object TransferEngine {
     }
 
     suspend fun startReceive(context: Context) = withContext(Dispatchers.IO) {
+        if (!running.compareAndSet(false, true)) return@withContext
         cancelled = false
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _state.update {
@@ -459,14 +462,17 @@ object TransferEngine {
         } finally {
             activeServer = null; activeSocket = null
             releaseLocks(wifiLock, wakeLock)
+            running.set(false)
         }
     }
 
     suspend fun startSend(context: Context, host: String, port: Int, uris: List<Uri>) = withContext(Dispatchers.IO) {
+        if (!running.compareAndSet(false, true)) return@withContext
         cancelled = false
         val target = host.trim()
         if (target.isEmpty() || target == "0.0.0.0" || target == "127.0.0.1" || target.startsWith("192.0.0.")) {
             _state.update { it.copy(mode = Mode.ERROR, error = "Invalid receiver IP ($target)") }
+            running.set(false)
             return@withContext
         }
         TransferService.start(context)
@@ -629,6 +635,7 @@ object TransferEngine {
         } finally {
             activeSocket = null
             releaseLocks(wifiLock, wakeLock)
+            running.set(false)
         }
     }
 }
