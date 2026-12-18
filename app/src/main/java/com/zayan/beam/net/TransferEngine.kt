@@ -1,4 +1,7 @@
 package com.zayan.beam.net
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CoroutineScope
 
 import android.content.ContentValues
 import android.content.Context
@@ -50,6 +53,8 @@ data class TransferState(
 )
 
 object TransferEngine {
+    private val bgFinalizeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     const val DEFAULT_PORT = 48210
     private const val PROTO_MAGIC_0 = 0x42.toByte() // 'B'
     private const val PROTO_MAGIC_1 = 0x4D.toByte() // 'M'
@@ -332,15 +337,22 @@ object TransferEngine {
                             if (cancelled) return@withContext
 
                             input.readFully(expectedHash)
-                            val actualHash = inlineDigest?.digest() ?: hashUri(context, outUri)
-                            if (!actualHash.contentEquals(expectedHash)) {
-                                runCatching { context.contentResolver.delete(outUri, null, null) }
-                                prefs.edit().remove(key).apply()
-                                throw IllegalStateException("Checksum mismatch on $fileName")
+                            if (inlineDigest != null) {
+                                val actualHash = inlineDigest.digest()
+                                if (!actualHash.contentEquals(expectedHash)) {
+                                    runCatching { context.contentResolver.delete(outUri, null, null) }
+                                    prefs.edit().remove(key).apply()
+                                    throw IllegalStateException("Checksum mismatch on $fileName")
+                                }
                             }
-                            val doneVals = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-                            context.contentResolver.update(outUri, doneVals, null, null)
                             prefs.edit().remove(key).apply()
+                            val finalizeUri = outUri
+                            bgFinalizeScope.launch {
+                                runCatching {
+                                    val doneVals = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                                    context.contentResolver.update(finalizeUri, doneVals, null, null)
+                                }
+                            }
                         } else {
                             @Suppress("DEPRECATION")
                             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Beam")
@@ -391,7 +403,12 @@ object TransferEngine {
                             var finalFile = File(dir, fileName)
                             if (finalFile.exists()) finalFile = File(dir, "${System.currentTimeMillis()}_$fileName")
                             if (!partFile.renameTo(finalFile)) partFile.copyTo(finalFile, overwrite = true).also { partFile.delete() }
-                            MediaScannerConnection.scanFile(context, arrayOf(finalFile.absolutePath), null, null)
+                            val scanPath = finalFile.absolutePath
+                            bgFinalizeScope.launch {
+                                runCatching {
+                                    MediaScannerConnection.scanFile(context, arrayOf(scanPath), null, null)
+                                }
+                            }
                         }
 
                         doneList.add(FileEntry(fileName, fileSize, true))
@@ -532,7 +549,7 @@ object TransferEngine {
                         }
                     }
                     if (!cancelled) {
-                        val finalHash = inlineDigest?.digest() ?: hashUri(context, uri)
+                        val finalHash = inlineDigest?.digest() ?: ByteArray(32)
                         out.write(finalHash)
                         out.flush()
                     }

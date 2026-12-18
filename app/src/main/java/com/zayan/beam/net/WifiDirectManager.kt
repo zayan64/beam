@@ -1,4 +1,7 @@
 package com.zayan.beam.net
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiInfo
+import android.net.ConnectivityManager
 
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
@@ -146,5 +149,66 @@ class WifiDirectManager(private val context: Context) {
         runCatching { manager.stopPeerDiscovery(channel, null) }
         runCatching { manager.removeGroup(channel, null) }
         _state.update { P2pState() }
+    }
+
+    private fun currentRouterFrequencyMhz(): Int {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+                val info = caps?.transportInfo as? WifiInfo
+                info?.frequency ?: -1
+            } else {
+                @Suppress("DEPRECATION")
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                wm?.connectionInfo?.frequency ?: -1
+            }
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    private fun createGroupWithScc(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        listener: WifiP2pManager.ActionListener
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val freq = currentRouterFrequencyMhz()
+            if (freq in 2412..2484 || freq in 5170..5885 || freq in 5925..7125) {
+                try {
+                    val sccCfg = WifiP2pConfig.Builder()
+                        .setGroupOperatingFrequency(freq)
+                        .build()
+                    mgr.createGroup(ch, sccCfg, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() = listener.onSuccess()
+                        override fun onFailure(reason: Int) = createGroup5GhzOrDefault(mgr, ch, listener)
+                    })
+                    return
+                } catch (_: Throwable) {}
+            }
+        }
+        createGroup5GhzOrDefault(mgr, ch, listener)
+    }
+
+    private fun createGroup5GhzOrDefault(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        listener: WifiP2pManager.ActionListener
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val bandCfg = WifiP2pConfig.Builder()
+                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+                    .build()
+                mgr.createGroup(ch, bandCfg, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() = listener.onSuccess()
+                    override fun onFailure(reason: Int) = createGroupWithScc(mgr, ch, listener)
+                })
+                return
+            } catch (_: Throwable) {}
+        }
+        createGroupWithScc(mgr, ch, listener)
     }
 }
